@@ -189,6 +189,13 @@ Guidance viết cho 1 màn 8 giây. Với ${D} giây, làm theo §10 "Khi nội 
 ${wrapUntrusted(guidance, crypto.randomBytes(8).toString('hex'), `GUIDANCE mẫu ${job.templateId}`)}
 `
     : '';
+  const extraNote = String(job.userNote || '').trim();
+  const noteBlock = extraNote ? `
+## Yêu cầu bổ sung của người dùng (ưu tiên áp dụng cho bố cục/màu/nhịp/chủ thể, vẫn giữ nguyên contract kỹ thuật AUTHORING)
+"""
+${extraNote}
+"""
+` : '';
   return `# Việc: dựng 1 cảnh video từ mẫu ${job.templateId} "${job.templateTitle}"
 
 Mày là AI dựng cảnh. Thư mục làm việc hiện tại là thư mục job \`${job.id}\`.
@@ -198,7 +205,7 @@ Mày là AI dựng cảnh. Thư mục làm việc hiện tại là thư mục jo
 """
 ${job.content}
 """
-${screenLangRule(lang, picked.lang)}
+${screenLangRule(lang, picked.lang)}${noteBlock}
 ## Các bước (làm đúng thứ tự)
 1. Đọc kỹ GUIDANCE (dưới) và AUTHORING (dưới).
 2. Rút "ô nội dung" theo §3 của guidance từ nội dung người dùng. ${lang === 'en' ? 'Viết TIẾNG ANH (xem mục "Ngôn ngữ chữ trên màn").' : 'Viết tiếng Việt đủ dấu.'} Ô nào cần số thì TÍNH THẬT (ghi công thức + giả định). Ghi \`brief.json\`:

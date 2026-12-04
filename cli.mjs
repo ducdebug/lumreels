@@ -16,9 +16,13 @@
 //   node cli.mjs voices [--json]   ·   voice-add <file> --name "Tên" --consent [--text "lời đoạn mẫu"]   ·   voice-rename <id> "Tên"   ·   voice-rm <id>
 import fs from 'node:fs';
 import path from 'node:path';
-import { createJob, createJobs, parseTemplateIds, MAX_BATCH, runJob, renderJob, runDue, listJobs, readJob, readLog, jobPaths, loadCatalog, hasGuidance, exportOutput } from './generator/jobs.mjs';
-import { parseArgs, probe } from './engine/lib.mjs';
+import {
+  createJob, createJobs, parseTemplateIds, MAX_BATCH, runJob, renderJob, runDue, listJobs, readJob, readLog, jobPaths,
+  loadCatalog, hasGuidance, approvePrompt, previewAndHold, reviseJob, deleteJob, readPrompt, setUserNote,
+} from './generator/jobs.mjs';
+import { parseArgs } from './engine/lib.mjs';
 import { rewriteScript } from './generator/rewrite.mjs';
+import { formatIssueLines } from './generator/hitl.mjs';
 
 const [cmd, ...rest] = process.argv.slice(2);
 const { pos, opt } = parseArgs(rest);
@@ -28,25 +32,44 @@ const audioOpts = () => ({ music: opt.music === true ? undefined : opt.music, vo
 
 function usage() {
   console.log(`LumReels CLI
-  make --template <id>[,<id>…] --content <file|chuỗi> [--duration 8] [--ratio 9:16] [--mode manual|claude|api|auto] [--model auto|opus|sonnet|haiku] [--guidance-lang auto|vi|en] [--at <giờ>] [--json]
+  make --template <id>[,<id>…] --content <file|chuỗi> [--note "dặn thêm"] [--duration 8] [--ratio 9:16] [--mode manual|claude|api|auto] [--model auto|opus|sonnet|haiku] [--guidance-lang auto|vi|en] [--hitl | --handoff | --pause-prompt | --pause-preview] [--at <giờ>] [--json]
        --template 009,045,062 : nhiều mẫu (tối đa ${MAX_BATCH}) → 1 job mỗi mẫu, cùng nội dung + tuỳ chọn, chạy lần lượt.
                                 Kiểm hết trước: 1 id sai / chưa có guidance thì không tạo job nào.
+       --note <file|chuỗi>    : lời dặn bổ sung riêng cho video này (màu, bố cục, chủ thể…) chèn vào PROMPT.md
+       --hitl (hoặc -i)       : chế độ Human-in-the-loop tương tác ngay trên terminal (duyệt/sửa prompt hoặc chạy model ngoài
+                                → chụp preview.jpg kiểm font → gõ lời nhờ AI sửa hoặc duyệt render MP4)
+       --handoff              : tự chạy prompt ở chatbot (ChatGPT, Gemini, Claude.ai…) hoặc agent khác: xuất prompt + HANDOFF.md
+                                (hướng dẫn từng bước: dán gì, đặt file ở đâu, nộp về bằng lệnh nào). Thêm --copy để chép clipboard
+       --pause-prompt         : chỉ sinh PROMPT.md (+ PROMPT.external.md) và dừng ở waiting_prompt (thêm --copy để chép clipboard)
+       --pause-preview        : AI viết cảnh + chụp preview.jpg rồi dừng ở waiting_review để kiểm trước khi render MP4
        --music <style|auto|none> --voice <tên giọng|vc-…|auto|none> --no-sfx : âm thanh (mặc định auto, auto, có sfx)
                                 vc-xxxxxxxx = giọng nhân bản của bạn (xem: node cli.mjs voices), chỉ đọc tiếng Việt
        --duration: 3 giây → 10 phút, số giây (90) hoặc phút:giây (1:30, 10:00). Mặc định 8.
        --ratio: tỉ lệ khung 9:16 (1080×1920, mặc định) · 16:9 (1920×1080) · 4:3 (1440×1080) · 3:4 (1080×1440)
        --guidance-lang: bản hướng dẫn mẫu AI đọc. auto (mặc định) = theo ngôn ngữ nội dung; en mà mẫu chưa dịch → bản Việt.
                         Chữ trên video luôn theo ngôn ngữ nội dung.
-       manual (mặc định): ghi jobs/<id>/PROMPT.md, job ở trạng thái waiting_agent. Agent viết
-                          jobs/<id>/brief.json + scene/index.html rồi gọi: node cli.mjs render <id>
+       manual (mặc định khi không bật --hitl): ghi jobs/<id>/PROMPT.md, dừng ở waiting_agent (agent viết
+                        jobs/<id>/brief.json + scene/index.html rồi gọi: node cli.mjs render <id>).
        claude: chạy Claude Code headless sinh cảnh, rồi tự render.
        api: gọi Anthropic API (ANTHROPIC_API_KEY trong .env). auto: api → claude → manual.
        --at 2026-11-28T07:00 : hẹn giờ (giờ máy). Job ở trạng thái scheduled; server đang bật tự chạy,
                               hoặc Task Scheduler gọi: node cli.mjs run-due
+  hitl <jobId>         mở menu tương tác trên terminal cho job bất kỳ (duyệt prompt / nộp cảnh ngoài / duyệt & sửa preview)
+  handoff <jobId> [--revise ["góp ý"]] [--copy] [--open]   bàn giao job cho chatbot / agent khác: xuất prompt + in hướng dẫn từng bước (HANDOFF.md)
+                       chưa có cảnh → bước dựng cảnh; --revise (hoặc đã có cảnh) → bước sửa cảnh kèm preview.jpg
+  prompt <jobId> [--copy] [--note "dặn mới" [--force]]       in PROMPT.md (--copy: chép clipboard; --note: đổi lời dặn rồi dựng lại PROMPT.md,
+                       PROMPT.md đã sửa tay thì cần --force vì sẽ mất phần sửa tay)
+  submit <jobId> [file] [--no-preview]                      nộp kết quả bàn giao: tự tìm external-reply.txt (câu trả lời chatbot, tự tách
+                       brief.json + audio.json + index.html) hoặc scene/index.html agent ngoài vừa ghi → kiểm tĩnh + chụp preview.jpg
+  preview <jobId> [--open]                                  chụp lại preview.jpg (16 khung + kiểm font) và dừng ở waiting_review
+  revise <jobId> "<lời sửa>" [--file <f>] [--mode api|claude] [--model opus|sonnet|haiku] [--external] [--copy] [--render]
+                       nhờ AI hệ thống sửa cảnh theo lời góp ý rồi chụp lại preview.jpg (--render: xuất MP4 luôn; --external: như handoff --revise)
+  rm <jobId>           xoá hẳn 1 job (thư mục jobs/<jobId>)
   rewrite --template <id> --content <file|chuỗi> [--duration 8] [--engine auto|api|claude] [--guidance-lang auto|vi|en] [--json]
                        viết lại nội dung thành kịch bản hợp mẫu + thời lượng (in ra, không tạo job)
   run-due              chạy mọi job hẹn giờ đã tới giờ
-  run <jobId>          chạy trọn 1 job (sinh cảnh + render), bỏ qua giờ hẹn
+  run <jobId> [--mode auto|api|claude] [--model auto|opus|sonnet|haiku] [--pause-preview]
+                       duyệt prompt & chạy 1 job (bỏ qua giờ hẹn; --pause-preview: dừng ở waiting_review trước khi render MP4)
   render <jobId> [--quality draft|looks|delivery] [--audio file]   preview.jpg + out.mp4
                        (có scene/audio.json thì tự trộn nhạc + sfx + lời và ghép vào out.mp4)
   audio <jobId> [--music <style|auto|none>] [--voice <tên|auto|none>] [--no-sfx] [--export] [--json]
@@ -219,22 +242,54 @@ try {
   } else if (cmd === 'make') {
     if (!opt.template || opt.template === true || !opt.content) { usage(); process.exit(2); }
     const content = readContent(String(opt.content));
-    const mode = opt.mode || process.env.VIDEOAI_CLI_MODE || 'manual';
+    const userNote = typeof opt.note === 'string' ? readContent(opt.note) : undefined;
+    const isInteractive = !!(opt.hitl || opt.i);
+    const isHandoff = !!opt.handoff && !isInteractive;
+    const stopPrompt = isInteractive || isHandoff || !!opt['pause-prompt'];
+    const stopPreview = isInteractive || isHandoff || !!opt['pause-preview'];
+    const mode = opt.mode || process.env.VIDEOAI_CLI_MODE || ((isInteractive || opt['pause-preview']) ? 'auto' : 'manual');
     const ids = parseTemplateIds(String(opt.template));
-    const input = { content, durationS: opt.duration === true ? undefined : opt.duration, aspect: typeof opt.ratio === 'string' ? opt.ratio : undefined, mode, model: typeof opt.model === 'string' ? opt.model : undefined, runAt: opt.at, source: 'cli', guidanceLang: typeof opt['guidance-lang'] === 'string' ? opt['guidance-lang'] : undefined,
-      audio: (({ music, voice, sfx }) => ({ music: music ?? 'auto', voice: voice ?? 'auto', sfx: sfx ?? true }))(audioOpts()) };
+    const input = {
+      content, userNote, hitl: { prompt: stopPrompt, preview: stopPreview },
+      durationS: opt.duration === true ? undefined : opt.duration, aspect: typeof opt.ratio === 'string' ? opt.ratio : undefined,
+      mode, model: typeof opt.model === 'string' ? opt.model : undefined, runAt: opt.at, source: 'cli',
+      guidanceLang: typeof opt['guidance-lang'] === 'string' ? opt['guidance-lang'] : undefined,
+      audio: (({ music, voice, sfx }) => ({ music: music ?? 'auto', voice: voice ?? 'auto', sfx: sfx ?? true }))(audioOpts()),
+    };
     // 1 mẫu: như cũ. Nhiều mẫu: kiểm cả lô rồi tạo hết, sau đó chạy lần lượt từng job.
     const jobs = ids.length > 1 ? createJobs({ ...input, templateIds: ids }) : [createJob({ ...input, templateId: ids[0] || String(opt.template) })];
+    const H = (isInteractive || stopPrompt) ? await import('./generator/cli-hitl.mjs') : null;
+    const HO = isHandoff ? await import('./generator/handoff.mjs') : null;
     const results = [];
     for (const [i, job] of jobs.entries()) {
       const p = jobPaths(job.id);
-      const done = await runJob(job.id);
+      if (!opt.json && jobs.length > 1) console.log(`\n[${i + 1}/${jobs.length}] mẫu ${job.templateId}`);
+      let done;
+      if (isInteractive && process.stdin.isTTY && !opt.json) {
+        done = await H.interactiveHitl(job.id, { stopPrompt: true, stopPreview: true });
+      } else if (isHandoff) {
+        const h = HO.writeHandoff(job.id, { stage: 'create', copy: opt.copy && i === 0 ? H.copyClipboard : null });
+        results.push({ ...readJob(job.id), paths: p, handoff: { guideFile: h.guideFile, promptFile: h.promptFile, replyFile: h.replyFile, copied: h.copied } });
+        if (!opt.json) console.log(`${h.guide}\n(Hướng dẫn đã lưu ở ${h.guideFile})`);
+        continue;
+      } else {
+        done = await runJob(job.id);
+      }
       results.push({ ...done, paths: p });
       if (opt.json) continue;
-      if (jobs.length > 1) console.log(`\n[${i + 1}/${jobs.length}] mẫu ${job.templateId}`);
       console.log(`job: ${job.id}  trạng thái: ${done.status}`);
       if (done.status === 'scheduled') console.log(`Hẹn chạy lúc: ${new Date(done.runAt).toLocaleString('vi-VN')} — server đang bật sẽ tự chạy, hoặc: node cli.mjs run-due`);
-      else if (done.status === 'waiting_agent') {
+      else if (done.status === 'waiting_prompt') {
+        const copied = opt.copy ? H.copyClipboard(readPrompt(job.id).prompt) : false;
+        console.log(`Prompt: ${p.prompt}${copied ? ' (đã copy clipboard)' : ''}`);
+        console.log(`Tiếp theo:\n  • Tương tác trực tiếp      : node cli.mjs hitl ${job.id}\n  • Gửi AI hệ thống          : node cli.mjs run ${job.id} --pause-preview\n  • Tự chạy ở chatbot/agent : node cli.mjs handoff ${job.id}`);
+      } else if (done.status === 'waiting_review') {
+        const issues = formatIssueLines(done.previewFonts || [], done.previewErrors || []);
+        console.log(`Preview 16 khung: ${p.preview}`);
+        if (issues.length) console.log(`Cảnh báo (${issues.length}):\n` + issues.map((x) => '  ' + x).join('\n'));
+        else console.log('Kiểm font/shader: OK (0 cảnh báo)');
+        console.log(`Tiếp theo:\n  • Tương tác trực tiếp : node cli.mjs hitl ${job.id}\n  • Nhờ AI sửa cảnh     : node cli.mjs revise ${job.id} "<lời góp ý>"\n  • Duyệt & xuất MP4    : node cli.mjs render ${job.id}`);
+      } else if (done.status === 'waiting_agent') {
         console.log(`Prompt: ${p.prompt}\nViết: ${p.scene}\\index.html (+ brief.json)\nRồi chạy: node cli.mjs render ${job.id}`);
       } else if (done.status === 'done') console.log(`MP4: ${p.mp4}\nPreview: ${p.preview}`);
       else if (done.error) console.log('Lỗi: ' + done.error);
@@ -350,11 +405,131 @@ ${res.warnings.length} cảnh báo âm thanh (xem trên)` : ''}`);
       console.log('đã xoá giọng ' + pos[0]);
     }
     process.exit(0);
-  } else if (cmd === 'run') {
-    // Chạy trọn 1 job (sinh cảnh theo chế độ + render). MCP dùng lệnh này ở tiến trình tách riêng.
+  } else if (cmd === 'hitl') {
     if (!pos[0]) { usage(); process.exit(2); }
+    const H = await import('./generator/cli-hitl.mjs');
+    const done = await H.interactiveHitl(pos[0], { stopPrompt: true, stopPreview: true });
+    const p = jobPaths(pos[0]);
+    if (opt.json) out({ ...done, paths: p });
+    else if (done?.status === 'done') console.log(`Xong! MP4: ${p.mp4}\nPreview: ${p.preview}`);
+    process.exit(done?.status === 'error' ? 1 : 0);
+  } else if (cmd === 'prompt') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    const id = pos[0];
+    if (!readJob(id)) { console.error('Không thấy job ' + id); process.exit(1); }
+    if (opt.external) { console.error(`Dùng: node cli.mjs handoff ${id}  (xuất prompt + hướng dẫn từng bước cho chatbot / agent khác)`); process.exit(2); }
+    if (typeof opt.note === 'string') setUserNote(id, readContent(opt.note), { force: !!opt.force });
+    const H = await import('./generator/cli-hitl.mjs');
+    const pr = readPrompt(id);
+    const copied = opt.copy ? H.copyClipboard(pr.prompt) : false;
+    if (opt.json) out({ jobId: id, file: jobPaths(id).prompt, copied, prompt: pr.prompt });
+    else if (opt.copy && !opt.print) console.log(`Đã copy ${jobPaths(id).prompt} vào clipboard (${pr.prompt.length} ký tự).`);
+    else console.log(pr.prompt);
+  } else if (cmd === 'handoff') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    const id = pos[0];
+    const H = await import('./generator/cli-hitl.mjs');
+    const { writeHandoff } = await import('./generator/handoff.mjs');
+    const feedback = typeof opt.revise === 'string' ? opt.revise : pos.slice(1).join(' ');
+    const h = writeHandoff(id, { stage: opt.revise ? 'revise' : 'auto', feedback, copy: opt.copy ? H.copyClipboard : null });
+    if (opt.open) H.openInOs(h.guideFile);
+    if (opt.json) out({ jobId: id, stage: h.stage, guideFile: h.guideFile, promptFile: h.promptFile, replyFile: h.replyFile, refFile: h.refFile, previewFile: h.previewFile, copied: h.copied });
+    else console.log(`${h.guide}\n(Hướng dẫn đã lưu ở ${h.guideFile})`);
+  } else if (cmd === 'submit') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    const id = pos[0];
+    const { collectHandoff } = await import('./generator/handoff.mjs');
+    const r = await collectHandoff(id, { file: pos[1] || null, preview: !opt['no-preview'] });
+    if (!r.ok) {
+      if (opt.json) out(r);
+      else {
+        console.error(r.source ? 'Cảnh bị từ chối (kiểm tĩnh). Dán các lỗi này lại cho AI bên kia sửa rồi nộp lại:' : 'Chưa nộp được:');
+        for (const e of r.errors || []) console.error('- ' + e);
+        if (r.hint) console.error(r.hint);
+      }
+      process.exit(1);
+    }
+    const from = r.source === 'reply' ? 'câu trả lời chatbot' : 'agent ngoài ghi thẳng scene/';
+    if (opt['no-preview']) {
+      if (opt.json) out(r);
+      else console.log(`Đã nhận cảnh (${from}). Chạy tiếp: node cli.mjs preview ${id} hoặc node cli.mjs render ${id}`);
+      process.exit(0);
+    }
+    const done = r.job;
+    const p = jobPaths(id);
+    const issues = formatIssueLines(done.previewFonts || [], done.previewErrors || []);
+    if (opt.json) out({ ...r, paths: p });
+    else {
+      for (const w of r.warnings || []) console.log('Cảnh báo kiểm tĩnh: ' + w);
+      if (r.audioWarning) console.log('Cảnh báo âm thanh: ' + r.audioWarning);
+      console.log(`Đã nhận cảnh (${from}).\nPreview 16 khung: ${p.preview}`);
+      console.log(issues.length ? `Cảnh báo (${issues.length}):\n` + issues.map((x) => '  ' + x).join('\n') : 'Kiểm font/shader: OK (0 cảnh báo)');
+      console.log(`Tiếp theo:\n  • Ưng ý, xuất MP4   : node cli.mjs render ${id}\n  • Nhờ AI sửa cảnh   : node cli.mjs revise ${id} "<lời góp ý>"\n  • Sửa ở nơi khác    : node cli.mjs handoff ${id} --revise "<lời góp ý>"`);
+    }
+    process.exit(done.previewErrors?.length ? 1 : 0);
+  } else if (cmd === 'preview') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    const id = pos[0];
+    const done = await previewAndHold(id);
+    const p = jobPaths(id);
+    if (opt.open) (await import('./generator/cli-hitl.mjs')).openInOs(p.preview);
+    const issues = formatIssueLines(done.previewFonts || [], done.previewErrors || []);
+    if (opt.json) out({ ...done, paths: p });
+    else {
+      console.log(`job: ${done.id}  trạng thái: ${done.status}\nPreview: ${p.preview}`);
+      console.log(issues.length ? `Cảnh báo (${issues.length}):\n` + issues.map((x) => '  ' + x).join('\n') : 'Kiểm font/shader: OK (0 cảnh báo)');
+    }
+    process.exit(done.previewErrors?.length ? 1 : 0);
+  } else if (cmd === 'revise') {
+    const id = pos[0];
+    const text = typeof opt.file === 'string' ? fs.readFileSync(opt.file, 'utf8') : pos.slice(1).join(' ');
+    if (!id || (!text.trim() && !opt.external)) { usage(); process.exit(2); }
+    if (opt.external) {
+      const H = await import('./generator/cli-hitl.mjs');
+      const { writeHandoff } = await import('./generator/handoff.mjs');
+      const h = writeHandoff(id, { stage: 'revise', feedback: text, copy: opt.copy ? H.copyClipboard : null });
+      if (opt.json) out({ jobId: id, stage: h.stage, guideFile: h.guideFile, promptFile: h.promptFile, replyFile: h.replyFile, previewFile: h.previewFile, copied: h.copied });
+      else console.log(`${h.guide}\n(Hướng dẫn đã lưu ở ${h.guideFile})`);
+      process.exit(0);
+    }
+    let done = await reviseJob(id, { feedback: text, mode: typeof opt.mode === 'string' ? opt.mode : undefined, model: typeof opt.model === 'string' ? opt.model : undefined });
+    if (!done.reviseError && !done.error && opt.render) done = await renderJob(id);
+    const p = jobPaths(id);
+    const issues = formatIssueLines(done.previewFonts || [], done.previewErrors || []);
+    if (opt.json) out({ ...done, paths: p });
+    else if (done.reviseError || done.error) {
+      console.error('Sửa cảnh lỗi: ' + (done.reviseError || done.error));
+    } else if (done.status === 'done') {
+      console.log(`Đã sửa & render xong!\nMP4: ${p.mp4}\nPreview: ${p.preview}`);
+    } else {
+      console.log(`Đã sửa cảnh! Preview mới: ${p.preview}`);
+      console.log(issues.length ? `Cảnh báo (${issues.length}):\n` + issues.map((x) => '  ' + x).join('\n') : 'Kiểm font/shader: OK (0 cảnh báo)');
+      console.log(`Duyệt & xuất MP4: node cli.mjs render ${id}`);
+    }
+    process.exit((done.reviseError || done.error) ? 1 : 0);
+  } else if (cmd === 'rm') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    if (!deleteJob(pos[0])) { console.error('Không thấy job ' + pos[0]); process.exit(1); }
+    console.log('đã xoá job ' + pos[0]);
+    process.exit(0);
+  } else if (cmd === 'run') {
+    // Chạy trọn 1 job (hoặc dừng ở waiting_review nếu --pause-preview). MCP dùng lệnh này ở tiến trình tách riêng.
+    if (!pos[0]) { usage(); process.exit(2); }
+    if (opt.mode || opt.model || opt['pause-preview'] || readJob(pos[0])?.status === 'waiting_prompt') {
+      approvePrompt(pos[0], {
+        mode: typeof opt.mode === 'string' ? opt.mode : undefined,
+        model: typeof opt.model === 'string' ? opt.model : undefined,
+        hitlPreview: opt['pause-preview'] ? true : undefined,
+      });
+    }
     const done = await runJob(pos[0], { force: true });
-    if (opt.json) out(done); else console.log(`job: ${done.id}  trạng thái: ${done.status}${done.error ? '  lỗi: ' + done.error : ''}`);
+    const p = jobPaths(pos[0]);
+    if (opt.json) out(done);
+    else {
+      console.log(`job: ${done.id}  trạng thái: ${done.status}${done.error ? '  lỗi: ' + done.error : ''}`);
+      if (done.status === 'waiting_review') console.log(`Preview 16 khung: ${p.preview}\nTiếp theo: node cli.mjs revise ${done.id} "<lời sửa>"  hoặc  node cli.mjs render ${done.id}`);
+      else if (done.status === 'done') console.log(`MP4: ${p.mp4}\nPreview: ${p.preview}`);
+    }
     process.exit(done.status === 'error' ? 1 : 0);
   } else if (cmd === 'run-due') {
     const res = await runDue({ log: (l) => console.log(l) });
@@ -363,7 +538,7 @@ ${res.warnings.length} cảnh báo âm thanh (xem trên)` : ''}`);
   } else if (cmd === 'list') {
     const jobs = listJobs();
     if (opt.json) out(jobs);
-    else for (const j of jobs) console.log(`${j.id}  ${j.status.padEnd(13)} ${j.templateId}  ${j.content.slice(0, 50).replace(/\s+/g, ' ')}`);
+    else for (const j of jobs) console.log(`${j.id}  ${j.status.padEnd(15)} ${j.templateId}  ${j.content.slice(0, 50).replace(/\s+/g, ' ')}`);
   } else if (cmd === 'show') {
     const j = readJob(pos[0] || '');
     if (!j) { console.error('Không thấy job'); process.exit(1); }

@@ -13,7 +13,11 @@ import { z } from 'zod';
 import {
   ROOT, MAX_DURATION_S, MAX_BATCH, templateName, createJob, createJobs, runJob, renderJob, previewJob, submitScene,
   readJob, listJobs, readLog, jobPaths, jobDir, resolveMode, jobActive,
+  readPrompt, savePrompt, approvePrompt, submitExternalScene, setUserNote,
 } from '../generator/jobs.mjs';
+import { formatIssueLines } from '../generator/hitl.mjs';
+import { writeHandoff, collectHandoff } from '../generator/handoff.mjs';
+import { copyClipboard } from '../generator/cli-hitl.mjs';
 import { rewriteScript } from '../generator/rewrite.mjs';
 import { reAudio, listVersions, saveAudioSpec } from '../generator/audio-job.mjs';
 import { MUSIC_STYLES } from '../engine/audio/music.mjs';
@@ -60,14 +64,46 @@ async function waitJob(id, ms, startStatus) {
   await new Promise((r) => setTimeout(r, 1500));
   for (;;) {
     const j = readJob(id);
-    if (j && ['done', 'error', 'waiting_agent'].includes(j.status) && (j.updatedAt || '') > startStatus) return j;
+    if (j && ['done', 'error', 'waiting_agent', 'waiting_prompt', 'waiting_review'].includes(j.status) && (j.updatedAt || '') > startStatus) return j;
     if (Date.now() - t0 > ms) return j;
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
 
 const previews = new Map(); // jobId → Promise preview đang chạy
-const server = new McpServer({ name: 'lumreels', version: '0.2.0' });
+
+// Cách chạy mặc định khi người dùng không nói: LUMREELS_FLOW = ask (mặc định: hỏi 1 lần mỗi cuộc chat) | auto | review | handoff
+const FLOWS = ['auto', 'review', 'handoff'];
+const FLOW_DEFAULT = (() => {
+  const v = String(process.env.LUMREELS_FLOW || 'ask').trim().toLowerCase();
+  return FLOWS.includes(v) ? v : 'ask';
+})();
+const INSTRUCTIONS = [
+  'LumReels dựng video ngắn từ mẫu (list_templates → create_video → preview → render_job).',
+  'Mỗi video có 3 cách chạy (tham số flow của create_video):',
+  '- auto: LumReels tự viết cảnh bằng AI hệ thống rồi render MP4 luôn, không hỏi gì thêm.',
+  '- review: dừng cho người dùng xem/sửa prompt (get_prompt, update_prompt → approve_and_run), rồi dừng ở preview để duyệt trước khi render.',
+  '- handoff: người dùng tự cầm prompt chạy ở chatbot (ChatGPT, Gemini, Claude.ai…) hoặc agent khác. Tool trả về field "guide" = hướng dẫn từng bước (file nào, dán vào đâu, đặt file ở đâu, làm gì tiếp).',
+  FLOW_DEFAULT === 'ask'
+    ? 'Người dùng chưa nói rõ cách nào trong cuộc trò chuyện này → HỎI 1 câu ngắn trước khi gọi create_video: "Để LumReels tự làm hết (auto), dừng cho bạn duyệt prompt/preview (review), hay xuất prompt để bạn tự chạy ở chatbot/agent khác (handoff)?". Đã chọn rồi thì dùng lại cho các video sau trong cùng cuộc trò chuyện, không hỏi lại.'
+    : `Máy này đặt mặc định LUMREELS_FLOW=${FLOW_DEFAULT}: dùng flow này, chỉ đổi khi người dùng nói rõ muốn cách khác.`,
+  'Khi tool trả "guide": trình bày NGUYÊN VĂN cho người dùng (giữ đường dẫn đầy đủ), rồi DỪNG chờ. Không tự viết cảnh thay họ.',
+  'Người dùng báo xong ("xong rồi", "đã dán", "nộp đi"…) với job đang bàn giao → collect_handoff. Họ dán thẳng câu trả lời của chatbot vào chat → submit_scene với raw.',
+  'collect_handoff/submit_scene trả lỗi kiểm tĩnh → đưa nguyên danh sách lỗi để họ dán lại cho AI bên kia sửa.',
+  'Đang ở bước bàn giao mà người dùng đổi ý muốn LumReels tự làm → approve_and_run (chưa có cảnh) hoặc revise_scene (đã có cảnh).',
+  'Có preview rồi: chỉ gọi render_job khi người dùng duyệt (trừ flow auto). Muốn sửa bằng AI bên ngoài → handoff_job với feedback.',
+].join('\n');
+
+const server = new McpServer({ name: 'lumreels', version: '0.3.0' }, { instructions: INSTRUCTIONS });
+
+/** Bàn giao 1 job → nội dung trả về cho client MCP (guide để trình bày nguyên văn cho người dùng). */
+function handoffInfo(h) {
+  return {
+    jobId: h.jobId, stage: h.stage, guideFile: h.guideFile, promptFile: h.promptFile, replyFile: h.replyFile,
+    refSheetFile: h.refFile, previewFile: h.previewFile, copiedToClipboard: h.copied,
+    next: 'Trình bày "guide" NGUYÊN VĂN cho người dùng rồi dừng chờ. Khi họ báo xong → collect_handoff({jobId}).',
+  };
+}
 
 server.registerTool('list_templates', {
   title: 'Danh sách mẫu video',
@@ -99,8 +135,25 @@ server.registerTool('get_template', {
 });
 
 /** Job vừa tạo (1 mẫu) → nội dung trả về cho client MCP. withPrompt=false: không kèm PROMPT (dùng khi tạo nhiều job). */
-async function startForMcp(job, mode, withPrompt = true) {
+async function startForMcp(job, mode, withPrompt = true, flow = 'auto', copy = false) {
   const p = jobPaths(job.id);
+  // flow handoff: xuất prompt + HANDOFF.md, trả hướng dẫn từng bước cho người dùng tự chạy ở chatbot/agent khác
+  if (flow === 'handoff') {
+    const h = writeHandoff(job.id, { stage: 'create', copy: copy ? copyClipboard : null });
+    return { info: { ...handoffInfo(h), templateId: job.templateId, templateTitle: job.templateTitle, status: 'waiting_prompt' }, guide: h.guide };
+  }
+  // flow review: dừng ở waiting_prompt, hỏi người dùng trước khi sinh cảnh
+  if (job.status === 'waiting_prompt') {
+    return {
+      info: {
+        jobId: job.id, templateId: job.templateId, templateTitle: job.templateTitle, status: 'waiting_prompt',
+        durationS: job.durationS, aspect: job.aspect, mode: job.mode, model: job.model?.alias || 'auto',
+        userNote: job.userNote || null, promptFile: p.prompt,
+        next: 'KHÔNG tự viết cảnh hay chạy AI ngay. Trình bày tóm tắt cấu hình + đường dẫn PROMPT.md rồi HỎI người dùng muốn: (1) Gửi prompt cho AI chạy (approve_and_run), (2) Sửa prompt / thêm dặn dò (update_prompt, xem toàn văn: get_prompt), hay (3) Tự chạy ở chatbot/agent khác (handoff_job). Chỉ tiếp tục sau khi người dùng xác nhận.',
+      },
+      prompt: null, // không đẩy cả trăm dòng prompt để tránh agent vội viết cảnh trước khi hỏi user; cần thì gọi get_prompt
+    };
+  }
   if (job.status === 'scheduled') {
     const note = 'Sẽ chạy khi tới giờ nếu server app đang bật (npm start) hoặc Task Scheduler gọi `node cli.mjs run-due`.';
     if (mode === 'agent') {
@@ -112,28 +165,33 @@ async function startForMcp(job, mode, withPrompt = true) {
   if (mode === 'agent' || resolveMode('auto') === 'manual') {
     const done = await runJob(job.id);
     return { info: { jobId: job.id, templateId: job.templateId, status: done.status, promptFile: p.prompt,
-      next: 'Viết TOÀN BỘ scene/index.html theo PROMPT, gọi submit_scene({jobId, html, brief}), rồi preview_job để tự nhìn và sửa (≤2 vòng), cuối cùng render_job.' },
+      next: 'Viết TOÀN BỘ scene/index.html theo PROMPT, gọi submit_scene({jobId, html, brief}), rồi preview_job để dừng cho người dùng duyệt trước khi gọi render_job.' },
       prompt: withPrompt ? fs.readFileSync(p.prompt, 'utf8') : null };
   }
-  spawnDetached(['run', job.id]); // tiến trình riêng: tắt client vẫn chạy tiếp
-  return { info: { jobId: job.id, templateId: job.templateId, status: 'queued', engine: resolveMode('auto'), note: 'Đang tự sinh cảnh + render (1–5 phút) ở tiến trình nền. Gọi get_job để xem trạng thái.' } };
+  spawnDetached(['run', job.id, ...(job.hitl?.preview ? ['--pause-preview'] : [])]); // tiến trình riêng: tắt client vẫn chạy tiếp
+  return { info: { jobId: job.id, templateId: job.templateId, status: 'queued', engine: resolveMode('auto'), hitl: job.hitl,
+    note: job.hitl?.preview ? 'Đang tự sinh cảnh và chụp preview.jpg (sẽ dừng ở waiting_review để người dùng duyệt trước khi render MP4). Gọi get_job để theo dõi.' : 'Đang tự sinh cảnh + render (1–5 phút) ở tiến trình nền. Gọi get_job để xem trạng thái.' } };
 }
 
 server.registerTool('create_video', {
   title: 'Tạo video',
   description: [
     'Tạo job video từ mẫu + nội dung. Truyền templateId (1 mẫu) HOẶC templateIds (mảng, tối đa ' + MAX_BATCH + ' mẫu): mỗi mẫu 1 job, cùng nội dung/thời lượng/âm thanh/chế độ/model;',
-    'kiểm cả lô trước, 1 id sai hoặc chưa có guidance thì không tạo job nào. Nhiều mẫu thì trả {jobs:[...]}, mỗi job có promptFile (đọc file đó thay vì PROMPT kèm theo).',
-    'mode "auto": app tự sinh cảnh (Claude API → Claude Code) rồi render, trả jobId ngay; theo dõi bằng get_job. model "auto" thì mỗi job tự chọn theo mẫu của nó.',
-    'mode "agent": trả về PROMPT; chính mày viết scene/index.html theo PROMPT rồi gọi submit_scene → preview_job → render_job.',
-    'runAt (ISO, vd 2026-11-28T07:00:00+07:00): hẹn giờ; job ở trạng thái scheduled, chạy khi tới giờ (cần server app đang bật hoặc Task Scheduler gọi run-due).',
+    'kiểm cả lô trước, 1 id sai hoặc chưa có guidance thì không tạo job nào.',
+    'flow: auto = tự sinh cảnh + render MP4 luôn; review = dừng ở waiting_prompt cho người dùng duyệt/sửa prompt, rồi dừng ở preview trước khi render;',
+    'handoff = xuất prompt + HANDOFF.md và trả "guide" (hướng dẫn từng bước) để người dùng tự chạy ở chatbot/agent khác, sau đó collect_handoff.',
+    'Người dùng chưa chọn flow trong cuộc trò chuyện này thì hỏi trước (xem hướng dẫn của server).',
   ].join(' '),
   inputSchema: {
     templateId: z.string().regex(TPL_REF).optional().describe('1 mẫu (mã tham chiếu: "009" hoặc "tac-gia.ten-goi/slug"). Dùng templateIds cho nhiều mẫu.'),
     templateIds: z.array(z.string().regex(TPL_REF)).min(1).max(MAX_BATCH).optional()
       .describe(`Nhiều mẫu (tối đa ${MAX_BATCH}), thay cho templateId: tạo 1 job mỗi mẫu với cùng nội dung + tuỳ chọn.`),
     content: z.string().min(5).max(4000),
-    mode: z.enum(['auto', 'agent']).default('auto'),
+    userNote: z.string().max(2000).optional().describe('Lời dặn bổ sung riêng cho video này (màu sắc, chủ thể, nhấn mạnh đoạn nào…) chèn nổi bật vào PROMPT.md.'),
+    flow: z.enum(['auto', 'review', 'handoff']).optional()
+      .describe(`auto (tự làm hết) | review (dừng duyệt prompt + preview) | handoff (người dùng tự chạy prompt ở chatbot/agent khác). Bỏ trống = ${FLOW_DEFAULT === 'ask' ? 'auto' : FLOW_DEFAULT}.`),
+    copy: z.boolean().default(false).describe('flow handoff: true = copy sẵn prompt vào clipboard của máy người dùng.'),
+    mode: z.enum(['auto', 'agent']).default('auto').describe('agent = chính bạn (AI đang chat) đọc PROMPT rồi viết cảnh + submit_scene. Bỏ qua khi flow=handoff.'),
     model: z.enum(['auto', 'opus', 'sonnet', 'haiku']).optional().describe('Model viết cảnh (chế độ auto). auto = Opus cho mẫu 3D/shader, Sonnet cho mẫu 2D.'),
     durationS: z.union([z.number().min(3).max(MAX_DURATION_S), z.string().regex(/^\s*\d{1,4}\s*s?\s*$|^\s*\d{1,2}:[0-5]\d\s*$/)]).optional()
       .describe('Thời lượng: 3 giây → 10 phút; số giây (90) hoặc "phút:giây" ("1:30"). Mặc định 8. > 60s: chia nhiều cảnh, render lâu (8s video ≈ 20–60s render) và tốn token hơn.'),
@@ -142,22 +200,203 @@ server.registerTool('create_video', {
     guidanceLang: z.enum(['auto', 'vi', 'en']).optional().describe('Bản hướng dẫn mẫu AI đọc: auto (mặc định) = theo ngôn ngữ nội dung; vi; en (mẫu chưa dịch thì dùng bản Việt). Chữ trên video luôn theo ngôn ngữ nội dung.'),
     audio: audioSchema.optional().describe('Âm thanh. Mặc định {music:"auto", voice:"auto", sfx:true}: AI chọn nhạc/tiếng động theo mẫu, chỉ đọc lời khi mẫu có narration.'),
   },
-}, async ({ templateId, templateIds, content, mode, model, durationS, ratio, runAt, audio, guidanceLang }) => {
+}, async ({ templateId, templateIds, content, userNote, flow, copy, mode, model, durationS, ratio, runAt, guidanceLang, audio }) => {
   if (templateId && templateIds) return fail('Chỉ truyền 1 trong 2: templateId hoặc templateIds');
   if (!templateId && !templateIds) return fail('Thiếu templateId (1 mẫu) hoặc templateIds (nhiều mẫu)');
-  const common = { content, durationS, aspect: ratio, mode: mode === 'agent' ? 'manual' : 'auto', model, runAt, source: 'mcp', audio, guidanceLang };
+  const f = flow || (FLOW_DEFAULT === 'ask' ? 'auto' : FLOW_DEFAULT);
+  const hitl = { prompt: f !== 'auto', preview: f !== 'auto' };
+  const common = { content, userNote, hitl, durationS, aspect: ratio, mode: mode === 'agent' && f !== 'handoff' ? 'manual' : 'auto', model, runAt, source: 'mcp', guidanceLang, audio };
   if (templateIds && templateIds.length > 1) {
     let jobs;
     try { jobs = createJobs({ ...common, templateIds }); } catch (e) { return fail(e.message); }
     const list = [];
-    for (const job of jobs) list.push((await startForMcp(job, mode, false)).info);
-    const next = mode === 'agent' ? 'Với từng job: đọc promptFile, viết scene/index.html, submit_scene → preview_job → render_job.' : 'Gọi get_job từng jobId để xem trạng thái.';
-    return { content: [json({ count: list.length, jobs: list, next })] };
+    let guide = null;
+    for (const [i, job] of jobs.entries()) {
+      const r = await startForMcp(job, mode, false, f, copy && i === 0);
+      if (r.guide && !guide) guide = r.guide;
+      list.push(r.info);
+    }
+    const next = f === 'handoff'
+      ? `Mỗi job có HANDOFF.md riêng (guideFile). "guide" dưới đây là của job đầu: các job còn lại làm y hệt, chỉ khác thư mục. Trình bày cho người dùng rồi dừng chờ; xong job nào thì collect_handoff job đó.`
+      : f === 'review'
+        ? 'Các job đang dừng ở waiting_prompt. Báo danh sách job + file prompt và hỏi người dùng duyệt (approve_and_run), sửa (update_prompt) hay tự chạy ở nơi khác (handoff_job).'
+        : (mode === 'agent' ? 'Với từng job: đọc promptFile, viết scene/index.html, submit_scene → preview_job → hỏi người dùng duyệt rồi mới render_job.' : 'Gọi get_job từng jobId để xem trạng thái.');
+    return { content: guide ? [json({ count: list.length, jobs: list, next }), text(guide)] : [json({ count: list.length, jobs: list, next })] };
   }
   let job;
   try { job = createJob({ ...common, templateId: templateId || templateIds[0] }); } catch (e) { return fail(e.message); }
-  const r = await startForMcp(job, mode, true);
-  return { content: r.prompt ? [json(r.info), text(r.prompt)] : [json(r.info)] };
+  let r;
+  try { r = await startForMcp(job, mode, true, f, copy); } catch (e) { return fail(e.message); }
+  const extra = r.guide || r.prompt;
+  return { content: extra ? [json(r.info), text(extra)] : [json(r.info)] };
+});
+
+server.registerTool('handoff_job', {
+  title: 'Bàn giao cho chatbot / agent khác',
+  description: [
+    'Xuất prompt + HANDOFF.md cho 1 job có sẵn để người dùng tự chạy ở chatbot (ChatGPT, Gemini, Claude.ai, model chạy máy) hoặc agent khác (Claude Code, Codex, Cursor…).',
+    'Chưa có cảnh → bàn giao bước dựng cảnh; đã có cảnh → bàn giao bước sửa cảnh (truyền feedback = góp ý của người dùng, kèm preview.jpg).',
+    'Trả "guide": trình bày NGUYÊN VĂN cho người dùng rồi dừng chờ; họ báo xong → collect_handoff.',
+  ].join(' '),
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    stage: z.enum(['auto', 'create', 'revise']).default('auto').describe('auto = tự chọn theo việc job đã có scene/index.html chưa.'),
+    feedback: z.string().max(3000).optional().describe('Bước sửa cảnh: góp ý của người dùng (trống = chỉ sửa lỗi kỹ thuật engine báo).'),
+    copy: z.boolean().default(false).describe('true = copy sẵn prompt vào clipboard của máy người dùng.'),
+  },
+}, async ({ jobId, stage, feedback, copy }) => {
+  try {
+    const h = writeHandoff(jobId, { stage, feedback, copy: copy ? copyClipboard : null });
+    return { content: [json(handoffInfo(h)), text(h.guide)] };
+  } catch (e) { return fail(e.message); }
+});
+
+/** Ảnh preview.jpg (+ ref-sheet) + cảnh báo font/shader + lời nhắc hỏi người dùng trước khi render. */
+function previewContent(jobId, { fonts = [], errors = [], include_reference = true, head = '' } = {}) {
+  const p = jobPaths(jobId);
+  const issues = formatIssueLines(fonts, errors);
+  const content = [];
+  if (head) content.push(text(head));
+  content.push(text(`preview.jpg (${p.preview}) — cảnh của job (đọc trái→phải, trên→dưới):`),
+    { type: 'image', data: fs.readFileSync(p.preview).toString('base64'), mimeType: 'image/jpeg' });
+  const ref = path.join(jobDir(jobId), 'ref-sheet.jpg');
+  if (include_reference && fs.existsSync(ref)) {
+    content.push(text('ref-sheet.jpg — video tham chiếu cùng dạng lưới:'), { type: 'image', data: fs.readFileSync(ref).toString('base64'), mimeType: 'image/jpeg' });
+  }
+  const fontNote = issues.length ? `\nCảnh báo kiểm font/shader (${issues.length}):\n${issues.join('\n')}` : '\nKiểm font/shader: OK (0 cảnh báo).';
+  content.push(text(`Đối chiếu §12 Tự kiểm trong guidance.${fontNote}\n\nKHÔNG tự gọi render_job ngay. Cho người dùng xem preview.jpg + tóm tắt kiểm tra, rồi hỏi họ muốn: (1) Duyệt → Render MP4 (render_job), (2) Góp ý để AI của LumReels sửa (revise_scene), hay (3) Sửa bằng chatbot/agent khác (handoff_job với feedback).`));
+  return content;
+}
+
+server.registerTool('collect_handoff', {
+  title: 'Nhận kết quả bàn giao',
+  description: [
+    'Gọi khi người dùng báo đã chạy xong prompt ở chatbot/agent khác. Tự tìm kết quả: file câu trả lời (mặc định jobs/<id>/external-reply.txt)',
+    'hoặc scene/index.html agent ngoài vừa ghi mới; tách brief/audio/html, kiểm tĩnh, chụp preview.jpg rồi trả ẢNH để người dùng duyệt.',
+    'Lỗi → trả danh sách lỗi để người dùng dán lại cho AI bên kia sửa. Người dùng dán câu trả lời thẳng vào chat thì dùng submit_scene với raw.',
+  ].join(' '),
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    file: z.string().max(1024).optional().describe('Đường dẫn file câu trả lời nếu người dùng lưu ở chỗ khác.'),
+    include_reference: z.boolean().default(false),
+  },
+}, async ({ jobId, file, include_reference }) => {
+  try {
+    const r = await collectHandoff(jobId, { file });
+    if (!r.ok) {
+      return { isError: true, content: [json({ ok: false, source: r.source, errors: r.errors, warnings: r.warnings, hint: r.hint,
+        next: r.source ? 'Đưa nguyên danh sách lỗi cho người dùng để họ dán lại cho AI bên kia sửa, lưu đè rồi báo lại.' : 'Nhắc người dùng làm theo HANDOFF.md rồi báo lại.' })] };
+    }
+    const j = r.job;
+    const head = JSON.stringify({ ok: true, jobId, status: j?.status, source: r.source, warnings: r.warnings, audioWarning: r.audioWarning }, null, 2);
+    if (!fs.existsSync(jobPaths(jobId).preview) || j?.previewErrors?.length) {
+      return { content: [text(head), json({ previewErrors: j?.previewErrors || ['không chụp được preview.jpg'], next: 'Báo lỗi preview cho người dùng; có thể bàn giao sửa (handoff_job với feedback) hoặc nhờ revise_scene.' })] };
+    }
+    return { content: previewContent(jobId, { fonts: j.previewFonts || [], include_reference, head }) };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('get_prompt', {
+  title: 'Lấy prompt của job',
+  description: 'Đọc PROMPT.md của job để người dùng xem (tuỳ chọn copy vào clipboard). Muốn mang prompt sang chatbot/agent khác chạy thì dùng handoff_job (có hướng dẫn từng bước).',
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    copy: z.boolean().default(false).describe('true = tự copy prompt vào clipboard hệ thống (đủ dấu tiếng Việt).'),
+    include_text: z.boolean().default(true).describe('false = chỉ trả đường dẫn file & trạng thái copy, không in toàn văn prompt (~40–50 KB) vào context.'),
+  },
+}, async ({ jobId, copy, include_text }) => {
+  try {
+    const pr = readPrompt(jobId);
+    const copied = copy ? copyClipboard(pr.prompt) : false;
+    const info = { jobId, file: jobPaths(jobId).prompt, userNote: pr.userNote, hasRef: pr.hasRef, copied };
+    return { content: include_text ? [json(info), text(pr.prompt)] : [json(info)] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('update_prompt', {
+  title: 'Sửa prompt / thêm dặn dò',
+  description: 'Cập nhật PROMPT.md của job trước khi chạy: truyền userNote để dựng lại PROMPT.md kèm lời dặn mới, HOẶC truyền prompt để ghi đè toàn văn PROMPT.md. PROMPT.md đã bị sửa tay thì đổi userNote sẽ bị từ chối (mất phần sửa tay) trừ khi force=true: hỏi người dùng trước. Job đang bàn giao thì tự làm mới luôn prompt + HANDOFF.md.',
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    userNote: z.string().max(2000).optional().describe('Lời dặn bổ sung mới (sẽ dựng lại PROMPT.md từ mẫu + nội dung + lời dặn này).'),
+    prompt: z.string().min(20).max(500_000).optional().describe('Toàn văn PROMPT.md đã sửa (dùng nếu muốn sửa trực tiếp toàn văn thay vì chỉ đổi userNote).'),
+    force: z.boolean().default(false).describe('true = cho phép dựng lại PROMPT.md dù đã bị sửa tay (người dùng đã đồng ý mất phần sửa tay).'),
+  },
+}, async ({ jobId, userNote, prompt, force }) => {
+  try {
+    const job = readJob(jobId);
+    if (!job) return fail('Không thấy job ' + jobId);
+    if (prompt !== undefined) savePrompt(jobId, { prompt, userNote });
+    else if (userNote !== undefined) setUserNote(jobId, userNote, { force });
+    else return fail('Cần truyền userNote hoặc prompt');
+    const out = { ok: true, jobId, promptFile: jobPaths(jobId).prompt };
+    if (job.handoff?.stage === 'create' && !fs.existsSync(jobPaths(jobId).sceneHtml)) {
+      const h = writeHandoff(jobId, { stage: 'create' });
+      return { content: [json({ ...out, ...handoffInfo(h), next: 'Prompt đã cập nhật và làm mới hướng dẫn bàn giao. Báo người dùng dùng lại file prompt mới (promptFile) rồi làm tiếp theo guide.' })] };
+    }
+    return { content: [json({ ...out, next: 'Prompt đã cập nhật. Hỏi người dùng xác nhận rồi gọi approve_and_run (hoặc handoff_job nếu họ muốn tự chạy ở nơi khác).' })] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('approve_and_run', {
+  title: 'Duyệt prompt & chạy AI sinh cảnh',
+  description: 'Gọi sau khi người dùng đã duyệt prompt ở waiting_prompt: gửi prompt cho AI hệ thống (Claude API / Claude Code) sinh cảnh. Mặc định pause_preview=true sẽ chụp preview.jpg rồi dừng ở waiting_review để người dùng duyệt trước khi render MP4.',
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    mode: z.enum(['auto', 'api', 'claude']).optional().describe('Đổi engine chạy AI nếu muốn.'),
+    model: z.enum(['auto', 'opus', 'sonnet', 'haiku']).optional().describe('Đổi model viết cảnh nếu muốn.'),
+    pause_preview: z.boolean().default(true).describe('true = dừng ở waiting_review sau khi chụp preview.jpg; false = render thẳng MP4 luôn.'),
+  },
+}, async ({ jobId, mode, model, pause_preview }) => {
+  try {
+    const { job, shouldEnqueue } = approvePrompt(jobId, { mode, model, hitlPreview: pause_preview });
+    if (!shouldEnqueue) {
+      return { content: [json({ ...jobSummary(job), note: job.status === 'waiting_agent' ? 'Máy chưa cấu hình ANTHROPIC_API_KEY hay Claude Code. Chính bạn có thể đọc PROMPT.md để tự viết cảnh (submit_scene) hoặc xuất prompt cho model ngoài (get_prompt external=true).' : 'Job đã hẹn giờ.' })] };
+    }
+    const before = job.updatedAt || '';
+    spawnDetached(['run', jobId, ...(pause_preview ? ['--pause-preview'] : [])]);
+    const done = await waitJob(jobId, 110_000, before);
+    const j = jobSummary(done);
+    if (done?.status === 'waiting_review') {
+      j.next = 'Đã sinh cảnh và chụp preview.jpg. Gọi preview_job để lấy ảnh preview trình bày cho người dùng duyệt trước khi gọi render_job.';
+    } else if (done?.status !== 'done' && done?.status !== 'error') {
+      j.note = 'AI vẫn đang viết cảnh ở tiến trình nền. Gọi get_job sau 30–60 giây.';
+    }
+    return { content: [json(j)] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('revise_scene', {
+  title: 'Sửa cảnh theo góp ý',
+  description: 'Nhờ AI của LumReels sửa cảnh sau khi người dùng xem preview.jpg và góp ý: sửa scene/index.html + chụp lại preview.jpg (dừng ở waiting_review, chưa render MP4). Người dùng muốn tự sửa bằng chatbot/agent khác thì dùng handoff_job với feedback.',
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    feedback: z.string().min(2).max(3000).describe('Lời góp ý cần sửa của người dùng.'),
+    mode: z.enum(['auto', 'api', 'claude']).optional(),
+    model: z.enum(['auto', 'opus', 'sonnet', 'haiku']).optional(),
+  },
+}, async ({ jobId, feedback, mode, model }) => {
+  try {
+    const job = readJob(jobId);
+    if (!job) return fail('Không thấy job ' + jobId);
+    // lời góp ý qua file: lời bắt đầu bằng "--" không bị hiểu nhầm thành cờ
+    const fbFile = path.join(jobDir(jobId), 'revise-feedback.txt');
+    fs.writeFileSync(fbFile, feedback);
+    const args = ['revise', jobId, '--file', fbFile];
+    if (mode) args.push('--mode', mode);
+    if (model) args.push('--model', model);
+    const before = job.updatedAt || '';
+    spawnDetached(args);
+    const done = await waitJob(jobId, 110_000, before);
+    const j = jobSummary(done);
+    if (done?.reviseError) return { isError: true, content: [json({ ...j, error: done.reviseError })] };
+    if (done?.status === 'waiting_review') {
+      j.next = 'Đã sửa cảnh và chụp lại preview.jpg. Gọi preview_job để cho người dùng xem bản mới trước khi render_job.';
+    } else if (done?.status !== 'done' && done?.status !== 'error') {
+      j.note = 'AI đang sửa cảnh ở tiến trình nền. Gọi get_job sau 30–60 giây.';
+    }
+    return { content: [json(j)] };
+  } catch (e) { return fail(e.message); }
 });
 
 server.registerTool('rewrite_script', {
@@ -177,21 +416,32 @@ server.registerTool('rewrite_script', {
 
 server.registerTool('submit_scene', {
   title: 'Nộp cảnh HTML',
-  description: 'Ghi jobs/<jobId>/scene/index.html (chỉ trong thư mục job) và scene/audio.json (nhạc + tiếng động + lời, AUTHORING §9; thiếu thì video không tiếng). Kiểm tĩnh như engine (không gọi mạng, không Math.random/Date.now, đủ VideoScene.define…). Lỗi → giữ bản cũ và trả danh sách lỗi.',
-  inputSchema: { jobId: z.string().regex(/^[\w-]{1,80}$/), html: z.string().min(50).max(2_000_000), brief: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
-    audio: z.union([z.string(), z.record(z.string(), z.any())]).optional().describe('Nội dung scene/audio.json (AUTHORING §9)') },
-}, async ({ jobId, html, brief, audio }) => {
+  description: 'Ghi jobs/<jobId>/scene/index.html (+ scene/audio.json, brief.json). Hỗ trợ truyền trực tiếp {html, brief, audio} HOẶC truyền {raw} = nguyên câu trả lời người dùng dán từ Model ngoài (ChatGPT/Gemini/Claude Web) để tự tách cả 3 file. Kiểm tĩnh như engine; lỗi → giữ bản cũ và trả danh sách lỗi.',
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    html: z.string().min(50).max(2_000_000).optional(),
+    raw: z.string().min(50).max(2_500_000).optional().describe('Nguyên văn câu trả lời của Model ngoài (có khối ```json / ```html); tự tách brief.json, audio.json và index.html.'),
+    brief: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
+    audio: z.union([z.string(), z.record(z.string(), z.any())]).optional().describe('Nội dung scene/audio.json (AUTHORING §9)'),
+  },
+}, async ({ jobId, html, raw, brief, audio }) => {
   try {
+    if (raw) {
+      const r = submitExternalScene(jobId, { raw, html, brief, audio });
+      return r.ok ? { content: [json({ ok: true, warnings: r.warnings, audioSaved: r.audioSaved, audioWarning: r.audioWarning, meta: r.meta, next: 'Gọi preview_job để chụp lưới 16 khung và trình bày cho người dùng duyệt trước khi render_job.' })] }
+        : { isError: true, content: [json({ ok: false, errors: r.errors, warnings: r.warnings })] };
+    }
+    if (!html) return fail('Cần truyền html hoặc raw');
     if (audio !== undefined) await saveAudioSpec(jobId, audio);
     const r = submitScene(jobId, html, brief);
-    return r.ok ? { content: [json({ ok: true, warnings: r.warnings, meta: r.meta, next: 'Gọi preview_job để xem lưới 16 khung.' })] }
+    return r.ok ? { content: [json({ ok: true, warnings: r.warnings, meta: r.meta, next: 'Gọi preview_job để xem lưới 16 khung và trình bày cho người dùng duyệt trước khi render_job.' })] }
       : { isError: true, content: [json({ ok: false, errors: r.errors, warnings: r.warnings })] };
   } catch (e) { return fail(e.message); }
 });
 
 server.registerTool('preview_job', {
   title: 'Xem preview',
-  description: 'Dựng preview.jpg (lưới 4×4 = 16 khung cách đều, khoảng 10–15 giây) và trả ẢNH để mày tự nhìn; kèm ảnh lưới của video tham chiếu nếu máy có (include_reference).',
+  description: 'Dựng preview.jpg (lưới 4×4 = 16 khung cách đều, khoảng 10–15 giây) + chạy kiểm font/shader và trả ẢNH + đường dẫn file. Trừ khi người dùng chọn flow auto, KHÔNG gọi render_job ngay mà phải cho người dùng duyệt trước.',
   inputSchema: { jobId: z.string().regex(/^[\w-]{1,80}$/), include_reference: z.boolean().default(true) },
 }, async ({ jobId, include_reference }) => {
   try {
@@ -206,15 +456,7 @@ server.registerTool('preview_job', {
     if (!r) return { content: [json({ ok: false, pending: true, note: 'Preview đang xếp hàng (máy đang render nhiều video). Gọi lại preview_job sau 30–60 giây.' })] };
     previews.delete(jobId);
     if (!r.ok) return { isError: true, content: [json({ ok: false, errors: r.errors })] };
-    const p = jobPaths(jobId);
-    const content = [text('preview.jpg — cảnh của job (đọc trái→phải, trên→dưới):'),
-      { type: 'image', data: fs.readFileSync(p.preview).toString('base64'), mimeType: 'image/jpeg' }];
-    const ref = path.join(jobDir(jobId), 'ref-sheet.jpg');
-    if (include_reference && fs.existsSync(ref)) {
-      content.push(text('ref-sheet.jpg — video tham chiếu cùng dạng lưới:'), { type: 'image', data: fs.readFileSync(ref).toString('base64'), mimeType: 'image/jpeg' });
-    }
-    content.push(text('Đối chiếu §12 Tự kiểm trong guidance. Sửa thì submit_scene lại; ổn thì render_job.'));
-    return { content };
+    return { content: previewContent(jobId, { fonts: r.fonts || [], include_reference }) };
   } catch (e) { return fail(e.message); }
 });
 

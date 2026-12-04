@@ -120,11 +120,25 @@ pip install edge-tts           # online fallback for both
 }
 ```
 
-Tools include `list_templates`, `rewrite_script`, `create_video`, `submit_scene`, `preview_job`, `render_job` and `set_audio`. Try asking your agent: *"Every morning at 7, take the latest news, make a 30-second video in style 009 and put it in my Drive."*
+Tools include `list_templates`, `rewrite_script`, `create_video`, `handoff_job`, `collect_handoff`, `submit_scene`, `preview_job`, `render_job` and `set_audio`. Try asking your agent: *"Every morning at 7, take the latest news, make a 30-second video in style 009 and put it in my Drive."*
 
 ```bash
 node cli.mjs make --template 009 --content script.txt --duration 30 --at 2026-12-01T07:00
 node cli.mjs make --template 009 --content script.txt --ratio 16:9   # 9:16 (default) · 16:9 · 4:3 · 3:4
+```
+
+### Three ways to run a video
+
+The agent asks once per conversation which way you want (set `LUMREELS_FLOW=auto|review|handoff` in `.env` to skip the question):
+
+- **auto**: LumReels writes the scene with its own AI and renders the MP4.
+- **review**: it stops so you can read or edit the prompt, and again at the 16-frame preview before rendering.
+- **handoff**: you run the prompt yourself in any chatbot (ChatGPT, Gemini, Claude.ai, a local model) or another agent (Claude Code, Codex, Cursor). LumReels writes `jobs/<id>/HANDOFF.md` with step-by-step instructions: which file to paste, which images to attach, where the result goes. Then say "done" (tool `collect_handoff`) or run `node cli.mjs submit <id>`. LumReels finds the reply, splits it into `brief.json` / `scene/audio.json` / `scene/index.html`, checks it and shows the preview.
+
+```bash
+node cli.mjs make --template 009 --content script.txt --handoff --copy   # prompt on the clipboard + guide
+node cli.mjs submit <jobId>                                              # bring the result back
+node cli.mjs handoff <jobId> --revise "bigger text"                      # hand a fix round out too
 ```
 
 ## How it works

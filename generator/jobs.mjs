@@ -16,13 +16,15 @@ import { normalizeAudioPrefs, styleFromGuidance } from '../engine/audio/prefs.mj
 import { isRestrictedSource } from '../engine/sandbox.mjs';
 import { resolveTemplate, readGuidance } from '../packs/registry.mjs';
 import { normRatio, dimsOf } from '../engine/ratio.mjs';
+import { validateAudioSpec } from '../engine/audio/mix.mjs';
+import { normalizeHitl, parseExternalOutput, buildExternalPrompt, buildExternalRevisePrompt, reviseSceneWithAi } from './hitl.mjs';
 
 export const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 export const JOBS = path.join(ROOT, 'jobs');
 export const TEMPLATES = path.join(ROOT, 'templates');
 
-// Trạng thái: scheduled → queued → generating → (waiting_agent) → previewing → rendering → done | error
-export const STATUS = ['scheduled', 'queued', 'generating', 'waiting_agent', 'previewing', 'rendering', 'done', 'error'];
+// Trạng thái: scheduled → (waiting_prompt) → queued → generating / revising → (waiting_agent) → previewing → (waiting_review) → rendering → done | error
+export const STATUS = ['scheduled', 'waiting_prompt', 'queued', 'generating', 'revising', 'waiting_agent', 'previewing', 'waiting_review', 'rendering', 'done', 'error'];
 // Chế độ: auto (api → claude → manual) | api | claude | manual (= agent: agent bên ngoài tự viết cảnh)
 export const MODES = ['auto', 'api', 'claude', 'manual'];
 
@@ -120,7 +122,7 @@ export function fmtDuration(s) {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-/** Tạo job. input = {templateId, content, durationS=8, aspect='9:16' (| ratio: 9:16 · 16:9 · 4:3 · 3:4), mode, runAt?, source?, guidanceLang?: auto|vi|en} */
+/** Tạo job. input = {templateId, content, userNote?, hitl?, durationS=8, aspect='9:16' (| ratio: 9:16 · 16:9 · 4:3 · 3:4), mode, runAt?, source?, guidanceLang?: auto|vi|en} */
 export function createJob(input) {
   const raw = String(input.templateId || '').trim();
   const t = resolveTemplate(raw);
@@ -131,6 +133,8 @@ export function createJob(input) {
   const content = String(input.content || '').trim();
   if (!content) throw new Error('Thiếu nội dung');
   if (content.length > 4000) throw new Error('Nội dung quá dài (tối đa 4000 ký tự)');
+  const userNote = checkUserNote(input.userNote);
+  const hitl = normalizeHitl(input.hitl);
   const durationS = parseDuration(input.durationS);
   const aspect = normRatio(input.aspect ?? input.ratio);
   const { width, height } = dimsOf(aspect);
@@ -149,16 +153,18 @@ export function createJob(input) {
   const sheet = t.source === 'builtin' ? refSheetPath(templateId) : null; // L10: không đưa ảnh của gói cho AI
   const hasRef = !!sheet && fs.existsSync(sheet);
   if (hasRef) fs.copyFileSync(sheet, path.join(dir, 'ref-sheet.jpg'));
+  const initStatus = hitl.prompt ? 'waiting_prompt' : (runAt && new Date(runAt) > new Date() ? 'scheduled' : 'queued');
   const job = {
     id, templateId, templateTitle: tpl.name, templateSource: t.source, ...(t.packId ? { packId: t.packId } : {}), restricted: isRestrictedSource(t.source),
-    content, durationS, aspect, width, height, mode, hasRef, audio, model, guidanceLang,
-    status: runAt && new Date(runAt) > new Date() ? 'scheduled' : 'queued',
+    content, ...(userNote ? { userNote } : {}), ...(hitl.prompt || hitl.preview ? { hitl } : {}),
+    durationS, aspect, width, height, mode, hasRef, audio, model, guidanceLang,
+    status: initStatus,
     runAt, source: input.source || 'api', createdAt: new Date().toISOString(),
   };
-  fs.writeFileSync(path.join(dir, 'PROMPT.md'), buildPrompt(job));
+  job.promptSha = writeSystemPrompt(job);
   writeJob(job);
   const gl = pickGuidance(job);
-  logTo(job)(`tạo job: mẫu ${templateId} "${tpl.name}", ${durationS}s, khung ${aspect} (${width}×${height}), chế độ ${mode}, model ${model.alias} (${model.why})${runAt ? ', hẹn ' + runAt : ''} (từ ${job.source}); chữ trên màn ${gl?.screen}, guidance bản ${gl?.lang}${guidanceLang !== 'auto' ? ` (người dùng chọn ${guidanceLang}${gl?.lang !== guidanceLang ? ', mẫu chưa có bản này' : ''})` : ''}`);
+  logTo(job)(`tạo job: mẫu ${templateId} "${tpl.name}", ${durationS}s, khung ${aspect} (${width}×${height}), chế độ ${mode}, model ${model.alias} (${model.why})${hitl.prompt ? ', dừng duyệt prompt' : ''}${hitl.preview ? ', dừng duyệt preview' : ''}${runAt ? ', hẹn ' + runAt : ''} (từ ${job.source}); chữ trên màn ${gl?.screen}, guidance bản ${gl?.lang}${guidanceLang !== 'auto' ? ` (người dùng chọn ${guidanceLang}${gl?.lang !== guidanceLang ? ', mẫu chưa có bản này' : ''})` : ''}`);
   return job;
 }
 
@@ -198,6 +204,7 @@ export function validateBatch(input) {
   const content = String(input.content || '').trim();
   if (!content) throw new Error('Thiếu nội dung');
   if (content.length > 4000) throw new Error('Nội dung quá dài (tối đa 4000 ký tự)');
+  checkUserNote(input.userNote);
   parseDuration(input.durationS);
   normRatio(input.aspect ?? input.ratio);
   const mode = input.mode === 'agent' ? 'manual' : (input.mode || 'manual');
@@ -261,10 +268,11 @@ export function jobActive(id) {
 }
 function release(id) { try { fs.rmSync(path.join(jobDir(id), '.claim'), { force: true }); } catch { /* bỏ qua */ } }
 
-/** Chạy job: sinh cảnh theo chế độ rồi render; manual → dừng ở waiting_agent; hẹn giờ chưa tới → giữ scheduled. */
+/** Chạy job: sinh cảnh theo chế độ rồi render (hoặc dừng ở waiting_review nếu bật hitl.preview); manual → dừng ở waiting_agent; hẹn giờ chưa tới → giữ scheduled; đang chờ duyệt prompt → giữ waiting_prompt. */
 export async function runJob(id, { force = false } = {}) {
   let job = readJob(id);
   if (!job) throw new Error('Không thấy job ' + id);
+  if (job.status === 'waiting_prompt' && !force) return job;
   if (job.status === 'scheduled' && !force && job.runAt && new Date(job.runAt) > new Date()) return job;
   const engine = resolveMode(job.mode);
   if (engine === 'manual') {
@@ -275,7 +283,7 @@ export async function runJob(id, { force = false } = {}) {
   if (!claim(id)) return readJob(id);
   try {
     const restricted = jobRestricted(job);
-    job = setStatus(job, 'generating', { engine, restricted });
+    job = setStatus(job, 'generating', { engine, restricted, reviseError: null });
     const log = logTo(job);
     const prompt = fs.readFileSync(path.join(jobDir(id), 'PROMPT.md'), 'utf8');
     const viaClaude = () => runClaude(jobDir(id), prompt, log, { timeoutMs: claudeTimeoutMs(job.durationS), model: job.model?.alias || job.model?.id, restricted }); // Claude Code nhận alias (opus/sonnet/haiku = bản mới nhất)
@@ -290,6 +298,10 @@ export async function runJob(id, { force = false } = {}) {
       } else r = { ...r, error: authMessage(r.status, { claudeAvailable: claudeOk }) };
     }
     if (!r.ok) return setStatus(job, 'error', { error: r.error });
+    const cur = readJob(id) || job;
+    if (cur.hitl?.preview) {
+      return await previewAndHold(id, { claimed: true, revision: { by: 'ai', engine, model: cur.model?.alias || cur.model?.id, note: 'Sinh cảnh lần đầu' } });
+    }
     return await renderJob(id, { claimed: true });
   } finally {
     release(id);
@@ -348,6 +360,269 @@ export async function previewJob(id) {
   return preview(path.join(dir, 'scene'), path.join(dir, 'preview.jpg'), logTo(job), { restricted: jobRestricted(job), expect: jobDims(job) });
 }
 
+/** Chụp preview.jpg + chạy fontCheck rồi dừng ở waiting_review để người dùng xem và duyệt trước khi render MP4. */
+export async function previewAndHold(id, { claimed = false, revision = null } = {}) {
+  let job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  if (!claimed && !claim(id)) return job;
+  try {
+    const dir = jobDir(id);
+    const log = logTo(job);
+    if (!fs.existsSync(path.join(dir, 'scene', 'index.html'))) return setStatus(job, 'error', { error: 'chưa có scene/index.html' });
+    job = setStatus(job, 'previewing');
+    const pv = await preview(path.join(dir, 'scene'), path.join(dir, 'preview.jpg'), log, { restricted: jobRestricted(job), expect: jobDims(job) });
+    const cur = readJob(id) || job;
+    const revisions = [...(cur.revisions || [])];
+    if (revision) revisions.push({ at: new Date().toISOString(), ...revision });
+    return setStatus(cur, 'waiting_review', {
+      previewFonts: pv.fonts || [],
+      previewErrors: pv.ok ? [] : (pv.errors || []),
+      reviseError: null,
+      ...(revisions.length ? { revisions: revisions.slice(-30) } : {}),
+    });
+  } finally {
+    if (!claimed) release(id);
+  }
+}
+
+/** Đọc PROMPT.md + bản prompt đã nối hướng dẫn cho Model Ngoài. */
+export function readPrompt(id) {
+  const job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  const file = path.join(jobDir(id), 'PROMPT.md');
+  const prompt = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  return {
+    prompt,
+    externalPrompt: buildExternalPrompt(job, prompt),
+    userNote: job.userNote || '',
+    hasRef: !!job.hasRef && fs.existsSync(path.join(jobDir(id), 'ref-sheet.jpg')),
+  };
+}
+
+const MAX_NOTE = 2000;
+const sha = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
+/** Kiểm lời dặn bổ sung (dùng chung cho tạo job, lô, sửa lời dặn). Trả chuỗi đã trim. */
+export function checkUserNote(v) {
+  const n = String(v || '').trim();
+  if (n.length > MAX_NOTE) throw new Error(`Ghi chú bổ sung quá dài (tối đa ${MAX_NOTE} ký tự)`);
+  return n;
+}
+/** Hệ thống dựng PROMPT.md từ job; trả sha để sau biết người dùng có sửa tay file hay không. */
+function writeSystemPrompt(job) {
+  const text = buildPrompt(job);
+  fs.writeFileSync(path.join(jobDir(job.id), 'PROMPT.md'), text);
+  return sha(text);
+}
+/** PROMPT.md đã bị sửa tay (qua savePrompt hay mở file sửa trực tiếp) kể từ lần hệ thống dựng gần nhất? Job cũ không có sha → coi như chưa. */
+export function promptEditedByHand(id) {
+  const job = readJob(id);
+  const f = path.join(jobDir(id), 'PROMPT.md');
+  if (!job?.promptSha || !fs.existsSync(f)) return false;
+  return sha(fs.readFileSync(f, 'utf8')) !== job.promptSha;
+}
+
+/**
+ * Đổi lời dặn bổ sung rồi dựng lại PROMPT.md. PROMPT.md đã sửa tay → từ chối (mất phần sửa) trừ khi force=true.
+ * Trả job đã cập nhật.
+ */
+export function setUserNote(id, note, { force = false } = {}) {
+  const job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  if (jobActive(id)) throw new Error('Job đang chạy, không thể sửa prompt lúc này');
+  const n = checkUserNote(note);
+  if (!force && promptEditedByHand(id)) {
+    const err = new Error('PROMPT.md đã được sửa tay; dựng lại với lời dặn mới sẽ MẤT phần sửa tay đó. Gọi lại với force=true (CLI: --force) nếu chấp nhận, hoặc sửa thẳng toàn văn PROMPT.md.');
+    err.code = 'PROMPT_EDITED';
+    throw err;
+  }
+  if (n) job.userNote = n; else delete job.userNote;
+  job.promptSha = writeSystemPrompt(job);
+  writeJob(job);
+  logTo(job)(n ? `đổi lời dặn bổ sung, dựng lại PROMPT.md: "${n.slice(0, 160)}"` : 'xoá lời dặn bổ sung, dựng lại PROMPT.md');
+  return job;
+}
+
+/**
+ * Ghi nhận job đang được bàn giao cho chatbot / agent ngoài (handoff.mjs).
+ * Job chưa có cảnh mà đang queued/scheduled → chuyển waiting_prompt để server không tự chạy chồng lên.
+ */
+export function markHandoff(id, { stage }) {
+  const job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  if (jobActive(id)) throw new Error('Job đang chạy, chờ xong rồi hãy bàn giao');
+  const html = path.join(jobDir(id), 'scene', 'index.html');
+  const sceneMtime = fs.existsSync(html) ? fs.statSync(html).mtimeMs : 0;
+  const handoff = { at: new Date().toISOString(), stage, sceneMtime };
+  if (stage === 'create' && ['queued', 'scheduled'].includes(job.status)) {
+    return setStatus(job, 'waiting_prompt', { handoff });
+  }
+  const updated = update(id, { handoff });
+  logTo(updated)(`bàn giao cho chatbot/agent ngoài (${stage === 'revise' ? 'sửa cảnh' : 'dựng cảnh'})`);
+  return updated;
+}
+
+/** Đã nhận kết quả bàn giao: ghi mốc để lần nộp sau không nhận lại đúng scene/index.html này. */
+export function closeHandoff(id) {
+  const job = readJob(id);
+  if (!job) return null;
+  const html = path.join(jobDir(id), 'scene', 'index.html');
+  const sceneMtime = fs.existsSync(html) ? fs.statSync(html).mtimeMs : 0;
+  return update(id, { handoff: { ...(job.handoff || {}), sceneMtime, collectedAt: new Date().toISOString() } });
+}
+
+/** Lưu PROMPT.md người dùng vừa chỉnh sửa. */
+export function savePrompt(id, { prompt, userNote } = {}) {
+  const job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  if (jobActive(id)) throw new Error('Job đang chạy, không thể sửa prompt lúc này');
+  const text = String(prompt ?? '');
+  if (text.trim().length < 20) throw new Error('Nội dung prompt quá ngắn (tối thiểu 20 ký tự)');
+  if (text.length > 500_000) throw new Error('Nội dung prompt quá dài (> 500 KB)');
+  const dir = jobDir(id);
+  fs.writeFileSync(path.join(dir, 'PROMPT.md'), text);
+  const patch = {};
+  if (userNote !== undefined) patch.userNote = checkUserNote(userNote) || undefined;
+  const updated = update(id, patch);
+  logTo(updated)(`người dùng cập nhật PROMPT.md (${text.length} ký tự)`);
+  return { ok: true, prompt: text, externalPrompt: buildExternalPrompt(updated, text) };
+}
+
+/**
+ * Duyệt prompt ở trạng thái waiting_prompt (hoặc gửi chạy lại): lưu prompt/mode/model nếu có rồi chuyển trạng thái sẵn sàng chạy.
+ * Trả { job, shouldEnqueue }.
+ */
+export function approvePrompt(id, { prompt, mode, model, hitlPreview } = {}) {
+  let job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  if (jobActive(id)) throw new Error('Job đang chạy');
+  if (prompt !== undefined && prompt !== null) savePrompt(id, { prompt });
+  job = readJob(id);
+  const patch = {};
+  if (mode !== undefined && mode !== null && mode !== '') {
+    const m = mode === 'agent' ? 'manual' : String(mode);
+    if (!MODES.includes(m)) throw new Error(`Chế độ không hợp lệ: ${mode}`);
+    patch.mode = m;
+  }
+  const nextMode = patch.mode || job.mode;
+  if (model !== undefined && model !== null && model !== '') {
+    const tpl = resolveTemplate(job.templateId);
+    patch.model = resolveModel(model, tpl?.meta?.technique || []);
+  }
+  const curHitl = normalizeHitl(job.hitl);
+  patch.hitl = { prompt: false, preview: hitlPreview !== undefined ? !!hitlPreview : curHitl.preview };
+  const eng = resolveMode(nextMode);
+  if (eng === 'manual') {
+    return { job: setStatus(job, 'waiting_agent', { ...patch, engine: 'manual' }), shouldEnqueue: false };
+  }
+  if (job.runAt && new Date(job.runAt) > new Date()) {
+    return { job: setStatus(job, 'scheduled', patch), shouldEnqueue: false };
+  }
+  return { job: setStatus(job, 'queued', patch), shouldEnqueue: true };
+}
+
+/**
+ * Nộp cảnh từ Model Ngoài (dán câu trả lời nguyên văn có khối ```html / ```json, hoặc gửi {html, audio, brief}).
+ * Kiểm tĩnh cả index.html và audio.json trước khi lưu.
+ */
+export function submitExternalScene(id, input = {}) {
+  const job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  if (jobActive(id)) throw new Error('Job đang chạy, chờ xong rồi nộp lại');
+  const parsed = parseExternalOutput(input);
+  if (!parsed.html) {
+    return { ok: false, errors: ['Không tìm thấy code HTML trong nội dung dán vào (cần khối ```html … ``` hoặc <!doctype html>…</html>)'] };
+  }
+  const r = submitScene(id, parsed.html, parsed.brief);
+  if (!r.ok) return r;
+  let audioSaved = false;
+  if (parsed.audio) {
+    validateAudioSpec(parsed.audio);
+    const af = path.join(jobDir(id), 'scene', 'audio.json');
+    fs.writeFileSync(af, JSON.stringify(parsed.audio, null, 2));
+    audioSaved = true;
+    logTo(job)('nhận kèm scene/audio.json từ người dùng/model ngoài');
+  }
+  return { ...r, audioSaved, audioWarning: parsed.audioWarning || null };
+}
+
+/** Đọc trọn gói cảnh hiện tại + tạo sẵn prompt sửa cho Model Ngoài. */
+export function readSceneBundle(id, { feedback = '' } = {}) {
+  const job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  const dir = jobDir(id);
+  const htmlFile = path.join(dir, 'scene', 'index.html');
+  const audioFile = path.join(dir, 'scene', 'audio.json');
+  const briefFile = path.join(dir, 'brief.json');
+  const promptFile = path.join(dir, 'PROMPT.md');
+  const hasScene = fs.existsSync(htmlFile);
+  const html = hasScene ? fs.readFileSync(htmlFile, 'utf8') : '';
+  const audio = fs.existsSync(audioFile) ? fs.readFileSync(audioFile, 'utf8') : '';
+  const brief = fs.existsSync(briefFile) ? fs.readFileSync(briefFile, 'utf8') : '';
+  const promptText = fs.existsSync(promptFile) ? fs.readFileSync(promptFile, 'utf8') : '';
+  const fontIssues = job.previewFonts || [];
+  const previewErrors = job.previewErrors || [];
+  return {
+    hasScene,
+    html,
+    audio,
+    brief,
+    fontIssues,
+    previewErrors,
+    reviseError: job.reviseError || null,
+    revisions: job.revisions || [],
+    hasPreview: fs.existsSync(path.join(dir, 'preview.jpg')),
+    hasRef: !!job.hasRef && fs.existsSync(path.join(dir, 'ref-sheet.jpg')),
+    externalRevisePrompt: hasScene
+      ? buildExternalRevisePrompt(job, { feedback, html, audio, promptText, fontIssues, previewErrors })
+      : buildExternalPrompt(job, promptText),
+  };
+}
+
+/** Nhờ AI hệ thống sửa cảnh theo lời góp ý rồi chụp lại preview.jpg và dừng ở waiting_review. */
+export async function reviseJob(id, { feedback, mode, model } = {}) {
+  let job = readJob(id);
+  if (!job) throw new Error('Không thấy job ' + id);
+  const dir = jobDir(id);
+  if (!fs.existsSync(path.join(dir, 'scene', 'index.html'))) throw new Error('Chưa có scene/index.html để sửa');
+  const wantMode = mode && mode !== 'manual' ? mode : (job.mode === 'manual' ? 'auto' : job.mode);
+  const engine = resolveMode(wantMode);
+  if (engine === 'manual') {
+    throw new Error('Chưa cấu hình AI hệ thống (ANTHROPIC_API_KEY hoặc Claude Code). Bạn có thể bấm "Copy prompt sửa cho Model ngoài".');
+  }
+  if (!claim(id)) return readJob(id);
+  try {
+    const restricted = jobRestricted(job);
+    const log = logTo(job);
+    job = setStatus(job, 'revising', { engine, restricted, reviseError: null });
+    log(`người dùng góp ý sửa cảnh: "${String(feedback || '').trim().slice(0, 240)}"`);
+    const r = await reviseSceneWithAi(job, dir, {
+      feedback, engine, model, restricted, timeoutMs: claudeTimeoutMs(job.durationS),
+    }, log, (usage) => update(id, { usage }));
+    if (!r.ok) {
+      log(`sửa cảnh lỗi: ${r.error}`);
+      const hasPv = fs.existsSync(path.join(dir, 'preview.jpg'));
+      return hasPv
+        ? setStatus(readJob(id) || job, 'waiting_review', { reviseError: r.error })
+        : setStatus(readJob(id) || job, 'error', { error: r.error });
+    }
+    return await previewAndHold(id, {
+      claimed: true,
+      revision: { by: 'ai', engine, model: r.model, note: String(feedback || '').trim().slice(0, 300) },
+    });
+  } finally {
+    release(id);
+  }
+}
+
+/** Xoá hẳn 1 job (không xoá khi đang chạy). */
+export function deleteJob(id) {
+  const job = readJob(id);
+  if (!job) return false;
+  if (jobActive(id)) throw new Error('Job đang chạy, không thể xoá lúc này');
+  fs.rmSync(jobDir(id), { recursive: true, force: true });
+  return true;
+}
+
 /** Preview + render một job đã có scene/index.html. */
 export async function renderJob(id, { quality = 'looks', audio, claimed = false } = {}) {
   let job = readJob(id);
@@ -373,7 +648,7 @@ export async function renderJob(id, { quality = 'looks', audio, claimed = false 
     const output = { mp4: 'out.mp4', preview: 'preview.jpg', width: v.width, height: v.height, fps: v.r_frame_rate, duration: Number(rr.probe?.format?.duration) };
     const exported = exportOutput(job, log);
     if (exported) output.exported = exported;
-    return setStatus(job, 'done', { output });
+    return setStatus(job, 'done', { output, previewFonts: rr.fonts || pv.fonts || [], previewErrors: [], reviseError: null });
   } finally {
     if (!claimed) release(id);
   }
@@ -409,7 +684,7 @@ export function exportOutput(job, log = () => {}) {
 /** Khi server khởi động lại: job đang chạy dở (không còn ai giữ) thì đánh lỗi. Job hẹn giờ giữ nguyên. */
 export function markStale() {
   for (const j of listJobs()) {
-    if (!['queued', 'generating', 'previewing', 'rendering'].includes(j.status)) continue;
+    if (!['queued', 'generating', 'revising', 'previewing', 'rendering'].includes(j.status)) continue;
     const lock = path.join(jobDir(j.id), '.claim');
     if (fs.existsSync(lock)) {
       const pid = Number(fs.readFileSync(lock, 'utf8'));

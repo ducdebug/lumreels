@@ -114,11 +114,25 @@ Bấm **Xoá khoá trong app** thì quay về khoá ở mục 2 hoặc 3 (nếu 
 }
 ```
 
-Agent có các tool `list_templates`, `rewrite_script`, `create_video`, `submit_scene`, `preview_job`, `render_job`, `set_audio`… Ví dụ nhờ agent: *"Mỗi sáng 7h lấy tin mới, dựng video mẫu 009 dài 30 giây rồi để vào Drive."*
+Agent có các tool `list_templates`, `rewrite_script`, `create_video`, `handoff_job`, `collect_handoff`, `submit_scene`, `preview_job`, `render_job`, `set_audio`… Ví dụ nhờ agent: *"Mỗi sáng 7h lấy tin mới, dựng video mẫu 009 dài 30 giây rồi để vào Drive."*
 
 ```bash
 node cli.mjs make --template 009 --content nd.txt --duration 30 --at 2026-12-01T07:00
 node cli.mjs make --template 009 --content nd.txt --ratio 16:9   # 9:16 (mặc định) · 16:9 · 4:3 · 3:4
+```
+
+### Ba cách chạy một video
+
+Agent hỏi bạn một lần mỗi cuộc trò chuyện (đặt `LUMREELS_FLOW=auto|review|handoff` trong `.env` để khỏi hỏi):
+
+- **auto**: LumReels tự viết cảnh bằng AI của nó rồi render MP4.
+- **review**: dừng cho bạn đọc/sửa prompt, và dừng lần nữa ở ảnh preview 16 khung trước khi render.
+- **handoff**: bạn tự chạy prompt ở chatbot bất kỳ (ChatGPT, Gemini, Claude.ai, model chạy máy) hoặc agent khác (Claude Code, Codex, Cursor). LumReels ghi `jobs/<id>/HANDOFF.md` hướng dẫn từng bước: dán file nào, đính kèm ảnh nào, kết quả đặt ở đâu. Xong thì nói "xong rồi" (tool `collect_handoff`) hoặc chạy `node cli.mjs submit <id>`: LumReels tự tìm câu trả lời, tách thành `brief.json` / `scene/audio.json` / `scene/index.html`, kiểm tra rồi cho xem preview.
+
+```bash
+node cli.mjs make --template 009 --content nd.txt --handoff --copy   # prompt vào clipboard + hướng dẫn
+node cli.mjs submit <jobId>                                          # mang kết quả về
+node cli.mjs handoff <jobId> --revise "chữ to hơn"                   # vòng sửa cũng bàn giao được
 ```
 
 Hướng dẫn có hình từng bước: **[docs/HUONG-DAN-KET-NOI-AGENT.md](docs/HUONG-DAN-KET-NOI-AGENT.md)**.
