@@ -158,17 +158,10 @@ function viaClaude(prompt) {
   });
 }
 
-/**
- * Viết lại kịch bản. input = {templateId, content, durationS?, engine?: auto|api|claude}
- * Trả {script, notes, engine, usage, templateId, durationS}. Lỗi → throw Error (thông báo tiếng Việt).
- * auto: api lỗi xác thực (401/403) mà máy có Claude Code → thử claude, ghi lại trong fallbackFrom.
- */
-export async function rewriteScript(input) {
-  const v = validate(input);
-  const want = input.engine || process.env.REWRITE_ENGINE || 'auto';
+/** Gọi AI text đơn giản (không tool): Anthropic API → Claude Code fallback. Dùng chung cho rewrite và gợi ý planning CLI. */
+export async function runTextAi(prompt, { engine: want = process.env.REWRITE_ENGINE || 'auto' } = {}) {
   const engine = resolveRewriteEngine(want);
   if (!engine) throw new Error(NO_AI);
-  const prompt = buildRewritePrompt(v);
   let used = engine; let fallbackFrom = null; let r;
   try {
     r = engine === 'api' ? await viaApi(prompt) : await viaClaude(prompt);
@@ -182,7 +175,19 @@ export async function rewriteScript(input) {
       throw new Error(`API ${e.status ?? ''} ${e.name}: ${String(e.message).slice(0, 300)}`);
     } else throw e;
   }
+  return { text: r.text, engine: used, ...(fallbackFrom ? { fallbackFrom } : {}), usage: r.usage };
+}
+
+/**
+ * Viết lại kịch bản. input = {templateId, content, durationS?, engine?: auto|api|claude}
+ * Trả {script, notes, engine, usage, templateId, durationS}. Lỗi → throw Error (thông báo tiếng Việt).
+ * auto: api lỗi xác thực (401/403) mà máy có Claude Code → thử claude, ghi lại trong fallbackFrom.
+ */
+export async function rewriteScript(input) {
+  const v = validate(input);
+  const prompt = buildRewritePrompt(v);
+  const r = await runTextAi(prompt, { engine: input.engine || process.env.REWRITE_ENGINE || 'auto' });
   const { script, notes } = parseRewrite(r.text);
   if (!script) throw new Error('AI không trả kịch bản đúng dạng <kich_ban>…</kich_ban>. Bấm lại thử.');
-  return { script, notes, engine: used, ...(fallbackFrom ? { fallbackFrom } : {}), usage: r.usage, templateId: v.templateId, durationS: v.durationS };
+  return { script, notes, engine: r.engine, ...(r.fallbackFrom ? { fallbackFrom: r.fallbackFrom } : {}), usage: r.usage, templateId: v.templateId, durationS: v.durationS };
 }

@@ -7,12 +7,18 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import readline from 'node:readline/promises';
 import {
-  readJob, jobPaths, readPrompt, approvePrompt, runJob, setUserNote, promptEditedByHand,
+  readJob, jobPaths, jobDir, readPrompt, approvePrompt, runJob, setUserNote, promptEditedByHand,
   previewAndHold, reviseJob, renderJob, resolveMode, MODES,
 } from './jobs.mjs';
 import { formatIssueLines } from './hitl.mjs';
 import { writeHandoff, collectHandoff } from './handoff.mjs';
 import { MODEL_CHOICES } from './config.mjs';
+import { planStart, planStep, planFinalize, rankStyleCandidates, extractGuidanceForScripting } from './plan.mjs';
+import { readJobContext } from './prompt.mjs';
+import { resolveRewriteEngine, runTextAi } from './rewrite.mjs';
+import { detectLang } from '../engine/audio/voice.mjs';
+import { audioOptions, styleFromGuidance, VIENEU_VOICES, KOKORO_VOICES } from '../engine/audio/prefs.mjs';
+import { readGuidance } from '../packs/registry.mjs';
 
 export { writeExternalPromptFile, writeExternalReviseFile } from './handoff.mjs';
 
@@ -270,4 +276,376 @@ export async function interactiveHitl(id, { stopPrompt = true, stopPreview = tru
   } finally {
     rl.close();
   }
+}
+
+function parseJsonBlock(text) {
+  const m = String(text || '').match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const raw = m ? m[1] : String(text || '');
+  const s = raw.indexOf('{');
+  const a = raw.indexOf('[');
+  const start = s >= 0 && (a < 0 || s < a) ? s : a;
+  if (start < 0) return null;
+  try { return JSON.parse(raw.slice(start)); } catch { return null; }
+}
+
+async function suggestTopStyles(topic, candidates, { ratio, durationS } = {}) {
+  const fallback = candidates.slice(0, 3).map((c) => ({
+    id: c.id,
+    kind: c.kind || (c.id === 'stick-scene' ? 'stick-scene' : 'template'),
+    name: c.name,
+    aspect: ratio || c.aspect || '9:16',
+    durationS: durationS || (c.kind === 'stick-scene' ? 15 : Math.max(c.durationS || 8, 12)),
+    angle: c.blurb || (c.fit && c.fit[0]) || `Trình bày chủ đề "${topic.slice(0, 60)}" theo phong cách ${c.name}`,
+  }));
+  if (!resolveRewriteEngine('auto')) return fallback;
+  try {
+    const pool = candidates.slice(0, 15).map((c) => ({
+      id: c.id, kind: c.kind, name: c.name, genre: c.genre, aspect: c.aspect, durationS: c.durationS,
+      fit: c.fit, notFit: c.notFit,
+    }));
+    const prompt = `Chọn ra ĐÚNG 3 style hợp nhất cho chủ đề video: "${topic}".
+Tránh mẫu có mục notFit xung đột với chủ đề. Sắp xếp từ hợp nhất (#1 = Mặc định) xuống #3.
+Ứng viên:
+${JSON.stringify(pool, null, 2)}
+
+Trả về CHỈ 1 mảng JSON gồm 3 phần tử dạng:
+[{"id":"008","kind":"template","aspect":"9:16","durationS":16,"angle":"1 câu ngắn giải thích ý tưởng hình ảnh cho chủ đề này"}]`;
+    const r = await runTextAi(prompt);
+    const parsed = parseJsonBlock(r.text);
+    if (!Array.isArray(parsed) || !parsed.length) return fallback;
+    const byId = new Map(candidates.map((c) => [c.id, c]));
+    const picked = [];
+    for (const item of parsed) {
+      const c = byId.get(String(item.id || '').trim());
+      if (!c || picked.some((x) => x.id === c.id)) continue;
+      picked.push({
+        id: c.id,
+        kind: c.kind,
+        name: c.name,
+        aspect: ratio || item.aspect || c.aspect || '9:16',
+        durationS: durationS || Number(item.durationS) || c.durationS || 12,
+        angle: String(item.angle || c.blurb || '').trim(),
+      });
+      if (picked.length === 3) break;
+    }
+    return picked.length >= 2 ? picked : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function draftScript(topic, style, guidanceSections, feedback = '', prevScript = null) {
+  const dur = style.durationS || 12;
+  const half = Math.max(3, Math.round(dur / 2));
+  const lang = detectLang(topic);
+  const fallback = {
+    durationS: dur,
+    lang,
+    scenes: [
+      {
+        scene: 1,
+        fromS: 0,
+        toS: half,
+        visual: `${style.angle || style.templateTitle}: mở đầu gây tò mò cho chủ đề "${topic}"`,
+        slots: { tieu_de: topic.slice(0, 36).toUpperCase() },
+        narration: lang === 'en' ? `Ever wondered about ${topic}?` : `Bạn đã bao giờ tự hỏi về ${topic} chưa?`,
+      },
+      {
+        scene: 2,
+        fromS: half,
+        toS: dur,
+        visual: feedback
+          ? `Giải thích cốt lõi + bổ sung theo góp ý: ${feedback}`
+          : `Giải thích cơ chế / điểm bất ngờ nhất của "${topic}" kèm khung kết rõ ràng`,
+        slots: { ket_luan: feedback ? feedback.slice(0, 42) : 'ĐIỂM MẤU CHỐT CẦN NHỚ' },
+        narration: feedback
+          ? `${lang === 'en' ? 'Key takeaway:' : 'Điểm quan trọng cần nhớ:'} ${feedback}`
+          : (lang === 'en' ? `Here is how ${topic} really works!` : `Đó chính là cách ${topic} thật sự hoạt động!`),
+      },
+    ],
+    assumptions: [],
+  };
+  if (!resolveRewriteEngine('auto')) return fallback;
+  try {
+    const prompt = `Lên kịch bản chia cảnh ngắn cho video về chủ đề: "${topic}".
+Style đã chọn: ${style.kind === 'stick-scene' ? 'stick-scene' : `mẫu ${style.templateId}`} "${style.templateTitle}" (${style.aspect}, ~${dur}s).
+Góc tiếp cận: ${style.angle || '(tự chọn hợp nhất)'}${style.styleNote ? `\nLưu ý hình ảnh: ${style.styleNote}` : ''}
+${prevScript ? `\nKịch bản trước đó:\n${JSON.stringify(prevScript, null, 2)}` : ''}
+${feedback ? `\nYêu cầu chỉnh sửa của người dùng (BẮT BUỘC cập nhật đúng ý này): "${feedback}"` : ''}
+
+Guidance (§1–§3):
+${String(guidanceSections || '').slice(0, 4000)}
+
+Trả về CHỈ 1 object JSON đúng cấu trúc:
+{"durationS": ${dur}, "lang": "${lang}", "scenes": [{"scene": 1, "fromS": 0, "toS": ${half}, "visual": "...", "slots": {"ten_o": "gia_tri"}, "narration": "..."}], "assumptions": []}`;
+    const r = await runTextAi(prompt);
+    const parsed = parseJsonBlock(r.text);
+    if (parsed && Array.isArray(parsed.scenes) && parsed.scenes.length) {
+      return {
+        durationS: Number(parsed.durationS) || dur,
+        lang: parsed.lang === 'en' || parsed.lang === 'vi' ? parsed.lang : lang,
+        scenes: parsed.scenes,
+        assumptions: Array.isArray(parsed.assumptions) ? parsed.assumptions : [],
+      };
+    }
+  } catch { /* dùng fallback */ }
+  return fallback;
+}
+
+function buildCliAudioChoices(job, script, audioCatalog) {
+  const lang = script.lang || 'vi';
+  const recMusic = audioCatalog?.recommendedMusic || 'playful';
+  const presets = audioCatalog?.voices?.preset || [];
+  const defaultPool = lang === 'en' ? KOKORO_VOICES : VIENEU_VOICES;
+  const primaryVoice = presets.find((v) => v.id === 'Trúc Ly' || v.id === 'af_heart') || presets[0] || defaultPool[0];
+  const altVoice = presets.find((v) => v.id !== primaryVoice?.id && v.gender !== primaryVoice?.gender)
+    || presets.find((v) => v.id !== primaryVoice?.id)
+    || defaultPool.find((v) => v.id !== primaryVoice?.id)
+    || primaryVoice;
+  const cues = [
+    { when: 'Mở đầu tiêu đề / chủ thể xuất hiện', sfx: 'pop' },
+    { when: 'Chuyển cảnh / nhấn mạnh cơ chế chính', sfx: 'whoosh' },
+    { when: 'Điểm chốt / lưu ý cuối video', sfx: 'ding' },
+  ];
+  return [
+    {
+      label: `Giọng ${primaryVoice?.id || 'Trúc Ly'} + Nhạc "${recMusic}" + SFX (pop, whoosh, ding)`,
+      data: {
+        music: { style: recMusic, gain: -9 },
+        voice: { id: primaryVoice?.id || (lang === 'en' ? 'af_heart' : 'Trúc Ly') },
+        sfx: { enabled: true, cues },
+        usedDefault: true,
+      },
+    },
+    {
+      label: `Giọng ${altVoice?.id || 'Hải Đăng'} + Nhạc "chill" + SFX`,
+      data: {
+        music: { style: 'chill', gain: -9 },
+        voice: { id: altVoice?.id || (lang === 'en' ? 'am_michael' : 'Hải Đăng') },
+        sfx: { enabled: true, cues },
+        usedDefault: false,
+      },
+    },
+    {
+      label: `Tắt giọng đọc, chỉ để chữ + Nhạc "${recMusic}" + SFX`,
+      data: {
+        music: { style: recMusic, gain: -6 },
+        voice: null,
+        sfx: { enabled: true, cues },
+        usedDefault: false,
+      },
+    },
+  ];
+}
+
+/**
+ * Luồng đồng quyết định từng bước trên Terminal (Spec 01 §5) khi chạy `node cli.mjs make --content "..."` không có `--template`,
+ * hoặc khi tiếp tục 1 job đang ở trạng thái `planning` (`node cli.mjs hitl <jobId>`).
+ */
+export async function interactivePlan({ jobId: existingId, topic, category, ratio, durationS, mode, model } = {}) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  let jobId = existingId;
+  let stepToken;
+  let candidates;
+  let currentStep;
+  let guidanceSections = '';
+  let audioCatalog = null;
+
+  try {
+    if (!jobId) {
+      const started = planStart({ topic, category, ratio, durationS, source: 'cli' });
+      jobId = started.jobId;
+      stepToken = started.stepToken;
+      candidates = started.candidates;
+      currentStep = 'style';
+      console.log(`\n✓ Đã tạo job ${jobId} (${started.contextFile})`);
+    } else {
+      const existing = readJob(jobId);
+      if (!existing) throw new Error('Không thấy job ' + jobId);
+      if (!existing.plan) return await interactiveHitl(jobId, { stopPrompt: true, stopPreview: true });
+      topic = existing.plan.topic || existing.content;
+      stepToken = existing.plan.gate?.token;
+      currentStep = existing.plan.currentStep || 'style';
+      candidates = rankStyleCandidates({ topic, category: existing.plan.category, ratio: existing.plan.requestedRatio || undefined }).candidates;
+      console.log(`\n→ Tiếp tục phiên planning job ${jobId} (đang ở bước: ${currentStep})`);
+    }
+
+    while (currentStep !== 'done') {
+      const job = readJob(jobId);
+      const ctx = readJobContext(jobDir(jobId));
+      stepToken = job?.plan?.gate?.token || stepToken;
+
+      // ---------- BƯỚC 1: STYLE ----------
+      if (currentStep === 'style') {
+        console.log(`\n── BƯỚC 1/3: CHỌN STYLE · chủ đề "${topic}" ──`);
+        const picks = await suggestTopStyles(topic, candidates, { ratio, durationS });
+        picks.forEach((p, idx) => {
+          const tag = idx === 0 ? '[1 - Mặc định]' : `[${idx + 1}]`;
+          console.log(`  ${tag} ${p.id} — ${p.name} (${p.aspect} · ~${p.durationS}s)`);
+          console.log(`       ${p.angle}`);
+        });
+        console.log(`  [q] Dừng tại đây (tiếp tục sau: node cli.mjs hitl ${jobId})`);
+        const raw = (await rl.question('Chọn [1/2/3], gõ mã mẫu (vd 008 hoặc stick-scene), hoặc góp ý (Enter / ok = 1 Mặc định): ')).trim();
+        const low = raw.toLowerCase();
+        if (low === 'q') {
+          console.log(`Đã lưu tại jobs/${jobId}/context/. Chạy lại bất cứ lúc nào: node cli.mjs hitl ${jobId}`);
+          return readJob(jobId);
+        }
+        let chosen = picks[0];
+        let usedDefault = false;
+        let styleNote = '';
+        if (!raw || low === 'ok' || low === '1') {
+          chosen = picks[0];
+          usedDefault = true;
+        } else if (low === '2' || low === '3') {
+          chosen = picks[Number(low) - 1] || picks[0];
+        } else if (low === 'stick-scene' || /^\d{1,3}$/.test(raw) || /^[a-z0-9-]+\.[a-z0-9-]+\/[a-z0-9-]+$/.test(raw)) {
+          const ref = /^\d{1,3}$/.test(raw) ? raw.padStart(3, '0') : raw;
+          chosen = {
+            id: ref,
+            kind: ref === 'stick-scene' ? 'stick-scene' : 'template',
+            aspect: ratio || (ref === 'stick-scene' ? '16:9' : '9:16'),
+            durationS: durationS || (ref === 'stick-scene' ? 15 : 12),
+            angle: `Áp dụng style ${ref} cho chủ đề "${topic}"`,
+          };
+        } else {
+          chosen = picks[0];
+          styleNote = raw;
+        }
+        try {
+          const res = planStep({
+            jobId,
+            step: 'style',
+            stepToken,
+            userConfirmed: true,
+            userReply: raw || 'ok (Mặc định)',
+            bypassTurnDelay: true,
+            data: {
+              kind: chosen.kind,
+              templateId: chosen.kind === 'stick-scene' ? null : chosen.id,
+              aspect: chosen.aspect,
+              durationS: chosen.durationS,
+              angle: chosen.angle,
+              styleNote,
+              pickedFrom: picks.map((p) => p.id),
+              usedDefault,
+            },
+          });
+          stepToken = res.stepToken;
+          guidanceSections = res.guidance?.sections || '';
+          console.log(`  ✓ Đã lưu ${res.savedFile}`);
+          currentStep = 'script';
+        } catch (e) {
+          console.log(`  ! ${e.message}`);
+        }
+        continue;
+      }
+
+      // ---------- BƯỚC 2: KỊCH BẢN ----------
+      if (currentStep === 'script') {
+        if (!guidanceSections && ctx.style?.kind === 'template' && ctx.style.templateId) {
+          guidanceSections = extractGuidanceForScripting(ctx.style.templateId).sections;
+        }
+        let draft = await draftScript(topic, ctx.style, guidanceSections, '', ctx.script);
+        let usedDefault = true;
+        for (;;) {
+          console.log(`\n── BƯỚC 2/3: DUYỆT KỊCH BẢN (${draft.durationS}s · ${draft.scenes.length} cảnh) ──`);
+          for (const sc of draft.scenes) {
+            console.log(`  Cảnh ${sc.scene} (${sc.fromS}–${sc.toS}s): ${sc.visual}`);
+            if (sc.slots && Object.keys(sc.slots).length) console.log(`    Chữ: ${JSON.stringify(sc.slots)}`);
+            if (sc.narration) console.log(`    Lời đọc: "${sc.narration}"`);
+          }
+          console.log('  [Mặc định: Duyệt kịch bản này] · gõ lời góp ý để sửa · [b] đổi lại Style · [q] dừng');
+          const raw = (await rl.question('Chọn (Enter / ok = Duyệt Mặc định): ')).trim();
+          const low = raw.toLowerCase();
+          if (low === 'q') {
+            console.log(`Đã lưu tại jobs/${jobId}/context/. Chạy lại bất cứ lúc nào: node cli.mjs hitl ${jobId}`);
+            return readJob(jobId);
+          }
+          if (low === 'b') {
+            currentStep = 'style';
+            break;
+          }
+          if (!raw || low === 'ok' || low === '1') {
+            const res = planStep({
+              jobId,
+              step: 'script',
+              stepToken,
+              userConfirmed: true,
+              userReply: raw || 'ok (Mặc định)',
+              bypassTurnDelay: true,
+              data: { ...draft, usedDefault },
+            });
+            stepToken = res.stepToken;
+            audioCatalog = res.audioCatalog;
+            console.log(`  ✓ Đã lưu ${res.savedFile} (+ brief.json)`);
+            currentStep = 'audio';
+            break;
+          }
+          // Người dùng nhập lời góp ý chỉnh sửa → cập nhật kịch bản rồi hiển thị lại để duyệt
+          console.log('  → Đang cập nhật kịch bản theo góp ý…');
+          draft = await draftScript(topic, ctx.style, guidanceSections, raw, draft);
+          usedDefault = false;
+        }
+        continue;
+      }
+
+      // ---------- BƯỚC 3: ÂM THANH ----------
+      if (currentStep === 'audio') {
+        if (!audioCatalog) {
+          const g = job.kind === 'template' && job.templateId ? readGuidance(job.templateId) : null;
+          audioCatalog = { recommendedMusic: g ? styleFromGuidance(g) : 'playful', voices: { preset: audioOptions().voices.filter((v) => v.engine && !v.mine) } };
+        }
+        const choices = buildCliAudioChoices(job, ctx.script, audioCatalog);
+        console.log(`\n── BƯỚC 3/3: CHỌN GIỌNG ĐỌC & NHẠC NỀN ──`);
+        choices.forEach((c, idx) => {
+          const tag = idx === 0 ? '[1 - Mặc định]' : `[${idx + 1}]`;
+          console.log(`  ${tag} ${c.label}`);
+        });
+        console.log('  [b] Sửa lại kịch bản · [s] Đổi lại style · [q] Dừng');
+        const raw = (await rl.question('Chọn [1/2/3/b/s/q] (Enter / ok = 1 Mặc định): ')).trim();
+        const low = raw.toLowerCase();
+        if (low === 'q') {
+          console.log(`Đã lưu tại jobs/${jobId}/context/. Chạy lại bất cứ lúc nào: node cli.mjs hitl ${jobId}`);
+          return readJob(jobId);
+        }
+        if (low === 'b') { currentStep = 'script'; continue; }
+        if (low === 's') { currentStep = 'style'; continue; }
+        const idx = (!raw || low === 'ok' || low === '1') ? 0 : (low === '2' ? 1 : (low === '3' ? 2 : -1));
+        if (idx < 0) { console.log('  ! Lựa chọn không hợp lệ (chọn 1, 2, 3, b, s hoặc q).'); continue; }
+        const res = planStep({
+          jobId,
+          step: 'audio',
+          stepToken,
+          userConfirmed: true,
+          userReply: raw || 'ok (Mặc định)',
+          bypassTurnDelay: true,
+          data: choices[idx].data,
+        });
+        console.log(`  ✓ Đã lưu ${res.savedFile} — ĐỦ CONTEXT!`);
+        currentStep = 'done';
+      }
+    }
+
+    // Biên dịch brief.json + PROMPT.md + scene/audio.json
+    const wantMode = mode || 'auto';
+    const fin = planFinalize({ jobId, mode: wantMode, model, includePrompt: false });
+    console.log(`\n✓ Đã khoá context và sinh PROMPT.md + brief.json + scene/audio.json (${fin.files.prompt})`);
+  } finally {
+    rl.close();
+  }
+
+  // Tiếp sang dựng cảnh → preview.jpg → hỏi duyệt xuất MP4
+  const eff = resolveMode(mode || 'auto');
+  if (eff !== 'manual') {
+    approvePrompt(jobId, { mode: mode || 'auto', model, hitlPreview: true });
+    console.log(`\n→ Đang dựng cảnh bằng AI (${eff}) và chụp preview.jpg…`);
+    const built = await runJob(jobId, { force: true });
+    if (built.status === 'error') {
+      console.log(`! Lỗi khi dựng cảnh: ${built.error}`);
+      return built;
+    }
+    return await interactiveHitl(jobId, { stopPrompt: false, stopPreview: true });
+  }
+  return await interactiveHitl(jobId, { stopPrompt: true, stopPreview: true });
 }

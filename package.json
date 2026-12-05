@@ -14,8 +14,6 @@
   "type": "module",
   "description": "Nội dung chữ + mẫu video -> AI viết cảnh HTML -> MP4 dọc 1080x1920",
   "scripts": {
-    "prestart": "node scripts/update.mjs",
-    "start": "node server/server.mjs",
     "postinstall": "node engine/setup.mjs",
     "make": "node cli.mjs make",
     "jobs": "node cli.mjs list"

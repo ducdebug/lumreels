@@ -17,6 +17,7 @@ import {
 } from '../generator/jobs.mjs';
 import { formatIssueLines } from '../generator/hitl.mjs';
 import { writeHandoff, collectHandoff } from '../generator/handoff.mjs';
+import { planStart, planStep, planFinalize, recordPreviewShown, assertPreviewGate } from '../generator/plan.mjs';
 import { copyClipboard } from '../generator/cli-hitl.mjs';
 import { rewriteScript } from '../generator/rewrite.mjs';
 import { reAudio, listVersions, saveAudioSpec } from '../generator/audio-job.mjs';
@@ -47,10 +48,11 @@ function jobSummary(j) {
   if (!j) return null;
   const p = jobPaths(j.id);
   return {
-    jobId: j.id, status: j.status, templateId: j.templateId, templateTitle: templateName(j.templateId) || j.templateTitle, mode: j.mode, engine: j.engine,
-    runAt: j.runAt || null, error: j.error || null, content: j.content.slice(0, 200), createdAt: j.createdAt, updatedAt: j.updatedAt,
+    jobId: j.id, status: j.status, kind: j.kind || 'template', templateId: j.templateId, templateTitle: templateName(j.templateId) || j.templateTitle, mode: j.mode, engine: j.engine,
+    runAt: j.runAt || null, error: j.error || null, content: String(j.content || '').slice(0, 200), createdAt: j.createdAt, updatedAt: j.updatedAt,
     output: j.output || null, audio: j.audio || null, audioStatus: j.audioStatus || null, audioError: j.audioError || null, usage: j.usage ? { costUSD: j.usage.costUSD, inputTokens: j.usage.inputTokens, outputTokens: j.usage.outputTokens } : null,
-    files: { mp4: fs.existsSync(p.mp4) ? p.mp4 : null, preview: fs.existsSync(p.preview) ? p.preview : null, scene: p.sceneHtml },
+    plan: j.plan ? { currentStep: j.plan.currentStep, completedSteps: j.plan.completedSteps || [], staleSteps: j.plan.staleSteps || [], finalizedAt: j.plan.finalizedAt || null } : null,
+    files: { mp4: fs.existsSync(p.mp4) ? p.mp4 : null, preview: fs.existsSync(p.preview) ? p.preview : null, scene: p.sceneHtml, contextDir: fs.existsSync(p.contextDir) ? p.contextDir : null },
   };
 }
 /** Chạy `node cli.mjs <args>` ở tiến trình TÁCH RIÊNG: client MCP đóng thì render vẫn chạy tiếp. */
@@ -79,19 +81,31 @@ const FLOW_DEFAULT = (() => {
   return FLOWS.includes(v) ? v : 'ask';
 })();
 const INSTRUCTIONS = [
-  'LumReels dựng video ngắn từ mẫu (list_templates → create_video → preview → render_job).',
-  'Mỗi video có 3 cách chạy (tham số flow của create_video):',
-  '- auto: LumReels tự viết cảnh bằng AI hệ thống rồi render MP4 luôn, không hỏi gì thêm.',
-  '- review: dừng cho người dùng xem/sửa prompt (get_prompt, update_prompt → approve_and_run), rồi dừng ở preview để duyệt trước khi render.',
-  '- handoff: người dùng tự cầm prompt chạy ở chatbot (ChatGPT, Gemini, Claude.ai…) hoặc agent khác. Tool trả về field "guide" = hướng dẫn từng bước (file nào, dán vào đâu, đặt file ở đâu, làm gì tiếp).',
+  'LumReels dựng video ngắn theo phong cách hai người cùng đạo diễn (đồng quyết định từng bước qua context/ + Step Gate).',
+  '',
+  '1. LUỒNG MẶC ĐỊNH (khi người dùng nêu ý tưởng/chủ đề làm video, vd "muốn làm 1 video về lò vi sóng", mà KHÔNG nói "tự làm hết đi / đừng hỏi"):',
+  '   - Bước 0: Gọi `plan_start({ topic })` → tạo `jobs/<id>/context/00-topic.md` + nhận ứng viên style kèm `fit`/`notFit` + `stepToken`.',
+  '   - Bước 1 (Style): Tự lọc ra 3–4 style hợp nhất (loại mẫu kỵ trong `notFit`), đánh dấu phương án tốt nhất là `[1 - Mặc định]`, trình bày ngắn gọn và DỪNG ĐỢI người dùng phản hồi. Khi người dùng trả lời → gọi `plan_step({ jobId, step: "style", stepToken, userConfirmed: true, userReply, data })` → lưu `context/01-style.json` + nhận §1–§3 của mẫu.',
+  '   - Bước 2 (Kịch bản): Dựa vào §3 Ô nội dung vừa nhận, đề xuất kịch bản chia cảnh + chữ trên màn + lời đọc kèm `[Mặc định: Duyệt kịch bản này]` và DỪNG ĐỢI phản hồi. Khi người dùng chốt/góp ý → cập nhật đúng ý rồi gọi `plan_step({ ..., step: "script", data })` → lưu `context/02-script.json` (+ `brief.json`) + nhận danh mục Giọng đọc/Nhạc/SFX.',
+  '   - Bước 3 (Âm thanh): Đề xuất `[1 - Mặc định]` (giọng + nhạc + kế hoạch SFX khớp cảnh) + 1–2 phương án thay thế, DỪNG ĐỢI phản hồi. Khi người dùng chốt → gọi `plan_step({ ..., step: "audio", data })` → lưu `context/03-audio.json`.',
+  '   - Bước 4 (Dựng cảnh & Preview): Gọi `plan_finalize({ jobId })` → biên dịch `brief.json` + `PROMPT.md` + `scene/audio.json` khung sườn → dựng cảnh (`submit_scene` hoặc `approve_and_run`) → gọi `preview_job` → cho người dùng xem `preview.jpg` + kết quả kiểm lỗi kèm `[Mặc định: Xuất MP4 luôn]` và DỪNG ĐỢI người dùng duyệt trước khi gọi `render_job`.',
+  '   - Cho phép lùi bước bất kỳ lúc nào: nếu người dùng đổi ý muốn đổi style hoặc sửa kịch bản ở bước sau, gọi lại `plan_step` với `step: "style"` hoặc `"script"` bằng `stepToken` hiện tại.',
+  '',
+  '2. QUY TẮC TRÌNH BÀY Ở MỌI BƯỚC:',
+  '   - Ngắn gọn, dễ quét mắt (tối đa 3–4 lựa chọn).',
+  '   - Luôn chọn sẵn phương án tốt nhất gắn nhãn `[1 - Mặc định]` (hoặc `[Mặc định: ...]`).',
+  '   - Nhắc người dùng có thể gõ `ok` / `1` / Enter để nhận mặc định, hoặc chọn số khác / góp ý thêm.',
+  '   - Sau mỗi câu hỏi: DỪNG NGAY chờ người dùng trả lời. Tuyệt đối KHÔNG tự đóng vai người dùng, KHÔNG gọi dồn `plan_start` → `plan_step` × 3 → `render_job` trong cùng một lượt.',
+  '',
+  '3. NGOẠI LỆ CHẠY THẲNG (Fast-track) & BÀN GIAO (Handoff):',
+  '   - Chỉ khi người dùng chủ động yêu cầu rõ ("cứ tự chọn mẫu rồi xuất MP4 luôn, khỏi hỏi", hoặc chạy lô/hẹn giờ với mã mẫu chỉ định sẵn) mới gọi thẳng `create_video(..., { flow: "auto" })`.',
   FLOW_DEFAULT === 'ask'
-    ? 'Người dùng chưa nói rõ cách nào trong cuộc trò chuyện này → HỎI 1 câu ngắn trước khi gọi create_video: "Để LumReels tự làm hết (auto), dừng cho bạn duyệt prompt/preview (review), hay xuất prompt để bạn tự chạy ở chatbot/agent khác (handoff)?". Đã chọn rồi thì dùng lại cho các video sau trong cùng cuộc trò chuyện, không hỏi lại.'
-    : `Máy này đặt mặc định LUMREELS_FLOW=${FLOW_DEFAULT}: dùng flow này, chỉ đổi khi người dùng nói rõ muốn cách khác.`,
-  'Khi tool trả "guide": trình bày NGUYÊN VĂN cho người dùng (giữ đường dẫn đầy đủ), rồi DỪNG chờ. Không tự viết cảnh thay họ.',
-  'Người dùng báo xong ("xong rồi", "đã dán", "nộp đi"…) với job đang bàn giao → collect_handoff. Họ dán thẳng câu trả lời của chatbot vào chat → submit_scene với raw.',
-  'collect_handoff/submit_scene trả lỗi kiểm tĩnh → đưa nguyên danh sách lỗi để họ dán lại cho AI bên kia sửa.',
-  'Đang ở bước bàn giao mà người dùng đổi ý muốn LumReels tự làm → approve_and_run (chưa có cảnh) hoặc revise_scene (đã có cảnh).',
-  'Có preview rồi: chỉ gọi render_job khi người dùng duyệt (trừ flow auto). Muốn sửa bằng AI bên ngoài → handoff_job với feedback.',
+    ? '   - Nếu gọi `create_video` trực tiếp với mã mẫu có sẵn mà người dùng chưa nói flow: hỏi ngắn chọn `auto` (tự làm hết), `review` (duyệt prompt/preview) hay `handoff` (tự chạy ở chatbot/agent khác).'
+    : `   - Máy này đặt mặc định LUMREELS_FLOW=${FLOW_DEFAULT} cho lệnh create_video trực tiếp.`,
+  '   - Khi tool trả "guide": trình bày NGUYÊN VĂN cho người dùng (giữ đường dẫn đầy đủ), rồi DỪNG chờ. Không tự viết cảnh thay họ.',
+  '   - Người dùng báo xong với job bàn giao → `collect_handoff`. Họ dán thẳng câu trả lời chatbot → `submit_scene` với `raw`.',
+  '   - Đang bàn giao mà đổi ý muốn LumReels tự làm → `approve_and_run` (chưa có cảnh) hoặc `revise_scene` (đã có cảnh).',
+  '   - Có preview rồi: CHỈ gọi `render_job` sau khi người dùng duyệt (trừ `create_video` với flow `auto`). Muốn sửa bằng AI bên ngoài → `handoff_job` với `feedback`.',
 ].join('\n');
 
 const server = new McpServer({ name: 'lumreels', version: '0.3.0' }, { instructions: INSTRUCTIONS });
@@ -104,6 +118,67 @@ function handoffInfo(h) {
     next: 'Trình bày "guide" NGUYÊN VĂN cho người dùng rồi dừng chờ. Khi họ báo xong → collect_handoff({jobId}).',
   };
 }
+
+// ---- Lập kế hoạch từng bước có Step Gate (Spec 01) ---------------------------------------------------------------
+server.registerTool('plan_start', {
+  title: 'Bắt đầu lên kế hoạch video từng bước',
+  description: [
+    'Khởi tạo hồ sơ job ở trạng thái planning, ghi jobs/<jobId>/context/00-topic.md, và trả danh sách ứng viên style (gồm mục Hợp / Không hợp + stick-scene) kèm stepToken cho bước "style".',
+    'LUÔN dùng tool này làm bước đầu mặc định khi người dùng nêu ý tưởng/chủ đề làm video (trừ khi họ yêu cầu chạy thẳng khỏi hỏi).',
+    'Sau khi gọi tool này: lọc ra 3–4 style hợp nhất, đánh dấu [1 - Mặc định], trình bày ngắn gọn cho người dùng rồi DỪNG ĐỢI phản hồi (CHƯA được gọi plan_step ngay trong cùng lượt).',
+  ].join(' '),
+  inputSchema: {
+    topic: z.string().min(3).max(4000).describe('Chủ đề hoặc yêu cầu gốc của người dùng (vd "muốn làm 1 video về lò vi sóng").'),
+    category: z.enum(['faceless', 'ads', 'multi-style', 'viet-nam']).optional().describe('Nhóm mẫu nếu người dùng nêu rõ.'),
+    ratio: z.enum(['9:16', '16:9', '4:3', '3:4']).optional().describe('Tỉ lệ khung hình mong muốn nếu người dùng nêu sẵn (mặc định 9:16).'),
+    durationS: z.union([z.number().min(3).max(MAX_DURATION_S), z.string().regex(/^\s*\d{1,4}\s*s?\s*$|^\s*\d{1,2}:[0-5]\d\s*$/)]).optional().describe('Thời lượng mong muốn nếu người dùng nêu sẵn.'),
+  },
+}, async ({ topic, category, ratio, durationS }) => {
+  try {
+    return { content: [json(planStart({ topic, category, ratio, durationS, source: 'mcp' }))] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('plan_step', {
+  title: 'Lưu quyết định 1 chặng (style / script / audio)',
+  description: [
+    'Lưu quyết định người dùng vừa chốt cho 1 chặng vào jobs/<jobId>/context/ (style → 01-style.json, script → 02-script.json + brief.json, audio → 03-audio.json) và trả dữ liệu + stepToken mới cho chặng tiếp theo.',
+    'Step Gate bắt buộc: phải truyền đúng stepToken hiện tại, userConfirmed=true, userReply (tóm tắt phản hồi vừa nhận từ người dùng), và KHÔNG được gọi dồn nhiều bước trong 1 lượt.',
+    'Cho phép lùi bước bất kỳ lúc nào (vd gọi lại step="style" khi đang ở "audio" để đổi style → hệ thống tự đánh dấu script cần duyệt lại).',
+  ].join(' '),
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    step: z.enum(['style', 'script', 'audio']).describe('Chặng cần lưu: style | script | audio.'),
+    stepToken: z.string().min(4).max(64).describe('Mã stepToken nhận từ plan_start hoặc lần plan_step liền trước.'),
+    userConfirmed: z.boolean().describe('Bắt buộc true — xác nhận người dùng ĐÃ phản hồi ở lượt trước.'),
+    userReply: z.string().min(1).max(1000).describe('Tóm tắt nguyên ý phản hồi của người dùng (vd "ok", "1", "thêm ý đừng bỏ giấy bạc vào lò") để lưu vào log.txt.'),
+    data: z.record(z.string(), z.any()).describe('Dữ liệu quyết định: style={kind, templateId, aspect, durationS, angle, styleNote?, pickedFrom?, usedDefault?}; script={durationS?, lang?, scenes:[{scene, fromS, toS, visual, slots, narration}], assumptions?, usedDefault?}; audio={music:{style, gain?}|null, voice:{id, engine?, lang?}|null, sfx:{enabled, cues:[{when, sfx, t?}]}, usedDefault?}.'),
+  },
+}, async ({ jobId, step, stepToken, userConfirmed, userReply, data }) => {
+  try {
+    return { content: [json(planStep({ jobId, step, stepToken, userConfirmed, userReply, data }))] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('plan_finalize', {
+  title: 'Khoá context & mở khoá dựng cảnh',
+  description: [
+    'Kiểm tra đủ 3 file context (01-style.json, 02-script.json, 03-audio.json, không có chặng stale) rồi biên dịch thành brief.json + PROMPT.md khoá chặt + scene/audio.json khung sườn.',
+    'Sau đó dựng cảnh (submit_scene hoặc approve_and_run) → preview_job → cho người dùng xem preview.jpg kèm [Mặc định: Xuất MP4 luôn] và DỪNG ĐỢI duyệt trước khi render_job.',
+  ].join(' '),
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/),
+    mode: z.enum(['agent', 'auto', 'api', 'claude']).optional().describe('agent (mặc định: chính bạn viết scene/index.html + submit_scene) | auto/api/claude (dùng AI hệ thống qua approve_and_run).'),
+    model: z.enum(['auto', 'opus', 'sonnet', 'haiku']).optional(),
+    include_prompt: z.boolean().default(true).describe('true = trả kèm toàn văn PROMPT.md để dựng cảnh ngay; false = chỉ trả đường dẫn file.'),
+  },
+}, async ({ jobId, mode, model, include_prompt }) => {
+  try {
+    const r = planFinalize({ jobId, mode, model, includePrompt: include_prompt });
+    const { promptText, ...info } = r;
+    return { content: promptText ? [json(info), text(promptText)] : [json(info)] };
+  } catch (e) { return fail(e.message); }
+});
 
 server.registerTool('list_templates', {
   title: 'Danh sách mẫu video',
@@ -264,7 +339,7 @@ function previewContent(jobId, { fonts = [], errors = [], include_reference = tr
     content.push(text('ref-sheet.jpg — video tham chiếu cùng dạng lưới:'), { type: 'image', data: fs.readFileSync(ref).toString('base64'), mimeType: 'image/jpeg' });
   }
   const fontNote = issues.length ? `\nCảnh báo kiểm font/shader (${issues.length}):\n${issues.join('\n')}` : '\nKiểm font/shader: OK (0 cảnh báo).';
-  content.push(text(`Đối chiếu §12 Tự kiểm trong guidance.${fontNote}\n\nKHÔNG tự gọi render_job ngay. Cho người dùng xem preview.jpg + tóm tắt kiểm tra, rồi hỏi họ muốn: (1) Duyệt → Render MP4 (render_job), (2) Góp ý để AI của LumReels sửa (revise_scene), hay (3) Sửa bằng chatbot/agent khác (handoff_job với feedback).`));
+  content.push(text(`Đối chiếu §12 Tự kiểm trong guidance.${fontNote}\n\nKHÔNG tự gọi render_job ngay. Cho người dùng xem preview.jpg + tóm tắt kiểm tra, đánh dấu rõ [Mặc định: Xuất MP4 luôn], rồi DỪNG ĐỢI họ chọn: (1) [Mặc định] Duyệt → Render MP4 (render_job), (2) Góp ý để sửa cảnh (revise_scene hoặc sửa code rồi preview lại), hay (3) Sửa bằng chatbot/agent khác (handoff_job với feedback).`));
   return content;
 }
 
@@ -292,6 +367,7 @@ server.registerTool('collect_handoff', {
     if (!fs.existsSync(jobPaths(jobId).preview) || j?.previewErrors?.length) {
       return { content: [text(head), json({ previewErrors: j?.previewErrors || ['không chụp được preview.jpg'], next: 'Báo lỗi preview cho người dùng; có thể bàn giao sửa (handoff_job với feedback) hoặc nhờ revise_scene.' })] };
     }
+    recordPreviewShown(jobId);
     return { content: previewContent(jobId, { fonts: j.previewFonts || [], include_reference, head }) };
   } catch (e) { return fail(e.message); }
 });
@@ -456,6 +532,7 @@ server.registerTool('preview_job', {
     if (!r) return { content: [json({ ok: false, pending: true, note: 'Preview đang xếp hàng (máy đang render nhiều video). Gọi lại preview_job sau 30–60 giây.' })] };
     previews.delete(jobId);
     if (!r.ok) return { isError: true, content: [json({ ok: false, errors: r.errors })] };
+    recordPreviewShown(jobId);
     return { content: previewContent(jobId, { fonts: r.fonts || [], include_reference }) };
   } catch (e) { return fail(e.message); }
 });
@@ -468,6 +545,7 @@ server.registerTool('render_job', {
   try {
     const before = readJob(jobId);
     if (!before) return fail('Không thấy job ' + jobId);
+    assertPreviewGate(before);
     if (['previewing', 'rendering', 'generating'].includes(before.status) && jobActive(jobId)) {
       return { content: [json({ ...jobSummary(before), note: 'Job đang chạy, gọi get_job sau.' })] };
     }

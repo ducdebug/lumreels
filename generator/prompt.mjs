@@ -40,6 +40,102 @@ ${layout}
 const fmt = (s) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`);
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
+const STICK_SCENE_GUIDANCE = `---
+id: "stick-scene"
+title: Stick Scene — Hoạt hình người que giải thích
+category: faceless
+genre: hoạt hình người que / giải thích trực quan
+technique: [svg, dom]
+difficulty: 2
+aspect: "16:9"
+duration_s: 15
+narration: true
+---
+
+## 1. Một câu
+Hoạt hình người que nét mực trên nền giấy kem ấm (#FAF6EE), dùng nhân vật người que biểu cảm + đạo cụ nét tay tối giản + ẩn dụ hình ảnh trực quan để giải thích một ý tưởng, cơ chế hoặc câu chuyện đời thường một cách hóm hỉnh, dễ hiểu.
+
+## 4. Phong cách hình
+- Nền giấy kem ấm \`#FAF6EE\` (hoặc vân giấy rất nhẹ), nét vẽ chính mực than đậm \`#1C1917\` dày 4–6px (\`stroke-linecap: round; stroke-linejoin: round\`), điểm nhấn màu ấm (đỏ san hô \`#E11D48\`, vàng nghệ \`#EAB308\`, xanh dương \`#2563EB\`, xanh lá \`#16A34A\`) dùng tiết chế cho chi tiết quan trọng.
+- Nhân vật người que: đầu tròn rõ biểu cảm (mắt, lông mày, miệng đổi theo cảm xúc), thân + khớp vai/khuỷu/hông/gối có thể gập tự nhiên, bàn chân chạm sàn vững không trượt; nét hơi rung nhẹ kiểu vẽ tay (wobble nhẹ hoặc path cong tự nhiên).
+- Chữ trên màn: font vẽ tay/tròn rõ dấu tiếng Việt ('Patrick Hand', 'Mali', 'Nunito', 'Baloo 2' trong AUTHORING §4), tương phản cao trên nền kem; tiêu đề trên cùng, phụ đề gọn dưới đáy trong vùng an toàn.
+
+## 7. Luật chuyển động
+- Mọi cử động đều có chuẩn bị (anticipation) và giữ nhịp (hold) rõ ràng để người xem đọc kịp ẩn dụ.
+- Giữa các cảnh chuyển mượt bằng trượt đạo cụ / phóng to / chuyển tư thế nhân vật; không cắt đen đột ngột.
+- Giữ tỷ lệ người que cân đối, không để tay chân xuyên mặt hay chồng chữ.
+
+## 9. Âm thanh (đề xuất)
+Giọng đọc tự nhiên, hóm hỉnh; nhạc nền playful hoặc chill nhẹ; tiếng động pop, whoosh, ding, tick đúng lúc đạo cụ/biểu cảm đổi.
+
+## 12. Tự kiểm
+- Nền giấy kem ấm, nét mực đậm sắc nét, không méo tỉ lệ khung?
+- Người que có tư thế rõ ràng, biểu cảm đổi theo từng cảnh, không đè chữ?
+- Chữ tiếng Việt đủ dấu, dễ đọc, nằm gọn trong vùng an toàn?
+- Mốc thời gian các cảnh và lời thoại khớp đúng kịch bản đã chốt?`;
+
+function readJsonSafe(file) {
+  try { return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null; } catch { return null; }
+}
+
+/** Đọc bộ file context đã chốt trong jobs/<jobId>/context/ (00-topic.md, 01-style.json, 02-script.json, 03-audio.json). */
+export function readJobContext(dir) {
+  const ctxDir = path.join(dir, 'context');
+  if (!fs.existsSync(ctxDir)) return { topic: null, style: null, script: null, audio: null, hasAny: false, isComplete: false };
+  const topicFile = path.join(ctxDir, '00-topic.md');
+  const topic = fs.existsSync(topicFile) ? fs.readFileSync(topicFile, 'utf8').trim() : null;
+  const style = readJsonSafe(path.join(ctxDir, '01-style.json'));
+  const script = readJsonSafe(path.join(ctxDir, '02-script.json'));
+  const audio = readJsonSafe(path.join(ctxDir, '03-audio.json'));
+  const hasAny = !!(topic || style || script || audio);
+  const isComplete = !!(style && script && audio);
+  return { topic, style, script, audio, hasAny, isComplete };
+}
+
+/** Khối đề bài khoá chặt theo các file trong jobs/<id>/context/ mà người dùng đã duyệt từng bước. */
+export function planContextRule(ctx) {
+  if (!ctx || (!ctx.style && !ctx.script && !ctx.audio)) return '';
+  const parts = ['\n## Quyết định đã được người dùng chốt trong `context/` (BẮT BUỘC BÁM ĐÚNG 100%, KHÔNG TỰ Ý ĐỔI KỊCH BẢN)'];
+  if (ctx.style) {
+    const s = ctx.style;
+    parts.push(
+      `### 1. Style & Góc tiếp cận (\`context/01-style.json\`)`,
+      `- Loại: \`${s.kind || 'template'}\`${s.templateId ? ` · Mẫu \`${s.templateId}\` (${s.templateTitle || ''})` : ''} · Khung: \`${s.aspect || '9:16'}\` · Thời lượng: \`${s.durationS || 8}s\``,
+      ...(s.angle ? [`- Góc tiếp cận đã chốt: ${s.angle}`] : []),
+      ...(s.styleNote ? [`- Lưu ý hình ảnh / tông màu từ người dùng: ${s.styleNote}`] : []),
+    );
+  }
+  if (ctx.script) {
+    const sc = ctx.script;
+    parts.push(`### 2. Kịch bản chia cảnh & Lời thoại (\`context/02-script.json\`, ngôn ngữ \`${sc.lang || 'vi'}\`, tổng \`${sc.durationS}s\`)`);
+    parts.push('- Thể hiện ĐÚNG các cảnh, mốc giây `fromS → toS`, mô tả hình ảnh, chữ trên màn (`slots`) và lời đọc (`narration`) dưới đây. KHÔNG tự sáng tác lệch ý hay bỏ bớt câu đã duyệt:');
+    for (const item of sc.scenes || []) {
+      const slotsStr = item.slots && Object.keys(item.slots).length ? ` | Chữ trên màn: ${JSON.stringify(item.slots)}` : '';
+      const narStr = item.narration ? ` | Lời đọc: "${item.narration}"` : '';
+      parts.push(`  - **Cảnh ${item.scene ?? ''} (${item.fromS}s → ${item.toS}s):** ${item.visual || ''}${slotsStr}${narStr}`);
+    }
+    if (Array.isArray(sc.assumptions) && sc.assumptions.length) {
+      parts.push(`- Giả định đã ghi nhận: ${sc.assumptions.join('; ')}`);
+    }
+  }
+  if (ctx.audio) {
+    const a = ctx.audio;
+    parts.push('### 3. Kế hoạch Âm thanh (\`context/03-audio.json\`)');
+    parts.push(`- Nhạc nền: ${a.music ? `style \`"${a.music.style}"\`, gain \`${a.music.gain ?? -9}\`` : 'KHÔNG nhạc nền (`"music": null`)'}`);
+    parts.push(`- Giọng đọc: ${a.voice ? `\`"${a.voice.id}"\` (engine: \`${a.voice.engine || 'auto'}\`, lang: \`${a.voice.lang || 'vi'}\`) — dùng ĐÚNG các câu \`narration\` ở mục 2 làm \`voice.lines\` trong \`scene/audio.json\`` : 'KHÔNG lời đọc (`"voice": null`)'}`);
+    if (a.sfx?.enabled === false) {
+      parts.push('- Tiếng động (SFX): TẮT (`"sfx": []`)');
+    } else if (Array.isArray(a.sfx?.cues) && a.sfx.cues.length) {
+      parts.push('- Kế hoạch SFX (đặt đúng mốc giây `t` khớp thời điểm hành động xảy ra trong `render(t)`):');
+      for (const c of a.sfx.cues) {
+        parts.push(`  - \`${c.sfx}\`${typeof c.t === 'number' ? ` (~${c.t}s)` : ''}: ${c.when}`);
+      }
+    }
+  }
+  parts.push('');
+  return parts.join('\n');
+}
+
 /** Tuỳ chọn âm thanh người dùng đã chọn (job.audio = {music, voice, sfx}) → luật thêm cho audio.json. */
 function audioRule(a, content = '') {
   if (!a || typeof a !== 'object') return '';
@@ -129,6 +225,9 @@ export function normGuidanceLang(v) {
  */
 export function pickGuidance(job) {
   const screen = screenLang(job);
+  if (job?.kind === 'stick-scene' || job?.templateId === 'stick-scene') {
+    return { md: STICK_SCENE_GUIDANCE, lang: 'vi', want: 'vi', screen };
+  }
   const pref = GUIDANCE_LANGS.includes(job?.guidanceLang) ? job.guidanceLang : 'auto';
   const want = pref === 'auto' ? screen : pref;
   const g = readGuidanceLang(job.templateId, want);
@@ -196,7 +295,12 @@ ${wrapUntrusted(guidance, crypto.randomBytes(8).toString('hex'), `GUIDANCE mẫu
 ${extraNote}
 """
 ` : '';
-  return `# Việc: dựng 1 cảnh video từ mẫu ${job.templateId} "${job.templateTitle}"
+  const planCtx = job?.id ? readJobContext(path.join(ROOT, 'jobs', job.id)) : null;
+  const contextBlock = planContextRule(planCtx);
+  const styleLabel = job.kind === 'stick-scene'
+    ? `stick-scene "${job.templateTitle || 'Stick Scene — Hoạt hình người que giải thích'}"`
+    : `mẫu ${job.templateId} "${job.templateTitle}"`;
+  return `# Việc: dựng 1 cảnh video từ ${styleLabel}
 
 Mày là AI dựng cảnh. Thư mục làm việc hiện tại là thư mục job \`${job.id}\`.
 Đầu ra: \`brief.json\`, \`scene/index.html\` (${FW}×${FH}${FW !== 1080 || FH !== 1920 ? ` — khung ${job.aspect}, xem mục "Khung" bên dưới` : ''}, ${D}s, 30fps) và \`scene/audio.json\` (nhạc + tiếng động), cùng phong cách mẫu, nội dung của người dùng.
@@ -205,7 +309,7 @@ Mày là AI dựng cảnh. Thư mục làm việc hiện tại là thư mục jo
 """
 ${job.content}
 """
-${screenLangRule(lang, picked.lang)}${noteBlock}
+${screenLangRule(lang, picked.lang)}${noteBlock}${contextBlock}
 ## Các bước (làm đúng thứ tự)
 1. Đọc kỹ GUIDANCE (dưới) và AUTHORING (dưới).
 2. Rút "ô nội dung" theo §3 của guidance từ nội dung người dùng. ${lang === 'en' ? 'Viết TIẾNG ANH (xem mục "Ngôn ngữ chữ trên màn").' : 'Viết tiếng Việt đủ dấu.'} Ô nào cần số thì TÍNH THẬT (ghi công thức + giả định). Ghi \`brief.json\`:
@@ -235,7 +339,7 @@ ${audioRule(job.audio, job.content)}${ratioRule(job.aspect)}
 Chỉ được: đọc/ghi/sửa file TRONG thư mục job này (đường dẫn tương đối \`./…\`), chạy đúng lệnh preview ở bước 4 (đối số chỉ trỏ vào \`scene\` và file trong thư mục job). Không đọc file ngoài thư mục job, không cài gì, không gọi mạng.${longNote}
 
 ${untrusted ? '' : `---
-# GUIDANCE mẫu ${job.templateId}
+# GUIDANCE ${styleLabel}
 ${guidance}
 
 `}---

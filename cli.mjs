@@ -32,7 +32,9 @@ const audioOpts = () => ({ music: opt.music === true ? undefined : opt.music, vo
 
 function usage() {
   console.log(`LumReels CLI
-  make --template <id>[,<id>…] --content <file|chuỗi> [--note "dặn thêm"] [--duration 8] [--ratio 9:16] [--mode manual|claude|api|auto] [--model auto|opus|sonnet|haiku] [--guidance-lang auto|vi|en] [--hitl | --handoff | --pause-prompt | --pause-preview] [--at <giờ>] [--json]
+  make [--template <id>[,<id>…]] --content <file|chuỗi> [--category faceless|ads|multi-style|viet-nam] [--note "dặn thêm"] [--duration 8] [--ratio 9:16] [--mode manual|claude|api|auto] [--model auto|opus|sonnet|haiku] [--guidance-lang auto|vi|en] [--hitl | --handoff | --pause-prompt | --pause-preview] [--at <giờ>] [--json]
+       Không truyền --template : vào luồng đồng quyết định từng bước trên terminal (gợi ý 3 style với Enter = 1 Mặc định
+                                → lưu context/00..03 → dựng cảnh → duyệt preview.jpg → xuất MP4).
        --template 009,045,062 : nhiều mẫu (tối đa ${MAX_BATCH}) → 1 job mỗi mẫu, cùng nội dung + tuỳ chọn, chạy lần lượt.
                                 Kiểm hết trước: 1 id sai / chưa có guidance thì không tạo job nào.
        --note <file|chuỗi>    : lời dặn bổ sung riêng cho video này (màu, bố cục, chủ thể…) chèn vào PROMPT.md
@@ -240,8 +242,42 @@ try {
     }
     process.exit(0);
   } else if (cmd === 'make') {
-    if (!opt.template || opt.template === true || !opt.content) { usage(); process.exit(2); }
+    if (!opt.content || opt.content === true) { usage(); process.exit(2); }
     const content = readContent(String(opt.content));
+    // Không truyền --template → vào luồng đồng quyết định từng bước (Spec 01 §5)
+    if (!opt.template || opt.template === true) {
+      if (process.stdin.isTTY && !opt.json) {
+        const H = await import('./generator/cli-hitl.mjs');
+        const done = await H.interactivePlan({
+          topic: content,
+          category: typeof opt.category === 'string' ? opt.category : undefined,
+          ratio: typeof opt.ratio === 'string' ? opt.ratio : undefined,
+          durationS: opt.duration === true ? undefined : opt.duration,
+          mode: typeof opt.mode === 'string' ? opt.mode : undefined,
+          model: typeof opt.model === 'string' ? opt.model : undefined,
+        });
+        const p = jobPaths(done.id);
+        if (done?.status === 'done') console.log(`Xong! MP4: ${p.mp4}\nPreview: ${p.preview}`);
+        process.exit(done?.status === 'error' ? 1 : 0);
+      } else {
+        const { planStart } = await import('./generator/plan.mjs');
+        const started = planStart({
+          topic: content,
+          category: typeof opt.category === 'string' ? opt.category : undefined,
+          ratio: typeof opt.ratio === 'string' ? opt.ratio : undefined,
+          durationS: opt.duration === true ? undefined : opt.duration,
+          source: 'cli',
+        });
+        if (opt.json) out(started);
+        else {
+          console.log(`job: ${started.jobId}  trạng thái: planning\nContext: ${started.contextFile}`);
+          console.log('Top 3 style gợi ý:');
+          started.candidates.slice(0, 3).forEach((c, i) => console.log(`  ${i === 0 ? '[1 - Mặc định]' : `[${i + 1}]`} ${c.id} — ${c.name} (${c.aspect})`));
+          console.log(`Tiếp tục tương tác trên terminal: node cli.mjs hitl ${started.jobId}`);
+        }
+        process.exit(0);
+      }
+    }
     const userNote = typeof opt.note === 'string' ? readContent(opt.note) : undefined;
     const isInteractive = !!(opt.hitl || opt.i);
     const isHandoff = !!opt.handoff && !isInteractive;
@@ -408,7 +444,10 @@ ${res.warnings.length} cảnh báo âm thanh (xem trên)` : ''}`);
   } else if (cmd === 'hitl') {
     if (!pos[0]) { usage(); process.exit(2); }
     const H = await import('./generator/cli-hitl.mjs');
-    const done = await H.interactiveHitl(pos[0], { stopPrompt: true, stopPreview: true });
+    const cur = readJob(pos[0]);
+    const done = cur?.status === 'planning'
+      ? await H.interactivePlan({ jobId: pos[0] })
+      : await H.interactiveHitl(pos[0], { stopPrompt: true, stopPreview: true });
     const p = jobPaths(pos[0]);
     if (opt.json) out({ ...done, paths: p });
     else if (done?.status === 'done') console.log(`Xong! MP4: ${p.mp4}\nPreview: ${p.preview}`);
@@ -538,7 +577,7 @@ ${res.warnings.length} cảnh báo âm thanh (xem trên)` : ''}`);
   } else if (cmd === 'list') {
     const jobs = listJobs();
     if (opt.json) out(jobs);
-    else for (const j of jobs) console.log(`${j.id}  ${j.status.padEnd(15)} ${j.templateId}  ${j.content.slice(0, 50).replace(/\s+/g, ' ')}`);
+    else for (const j of jobs) console.log(`${j.id}  ${j.status.padEnd(15)} ${String(j.templateId || j.kind || '(plan)').padEnd(11)} ${String(j.content || '').slice(0, 50).replace(/\s+/g, ' ')}`);
   } else if (cmd === 'show') {
     const j = readJob(pos[0] || '');
     if (!j) { console.error('Không thấy job'); process.exit(1); }

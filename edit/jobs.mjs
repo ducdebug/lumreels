@@ -11,7 +11,7 @@ import { listStyles, loadStyle, parseNames, STYLES_DIR } from './planner.mjs';
 import { setupStatus } from './env.mjs';
 import { resolveEditStyle } from '../packs/registry.mjs';
 import { probeSource } from './ingest.mjs';
-import { redact } from '../server/logs.mjs';
+import { redact } from '../engine/redact.mjs';
 import { withFrame, frameOf } from './edl.mjs';
 import { normRatio } from '../engine/ratio.mjs';
 

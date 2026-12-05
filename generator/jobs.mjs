@@ -23,8 +23,8 @@ export const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 export const JOBS = path.join(ROOT, 'jobs');
 export const TEMPLATES = path.join(ROOT, 'templates');
 
-// Trạng thái: scheduled → (waiting_prompt) → queued → generating / revising → (waiting_agent) → previewing → (waiting_review) → rendering → done | error
-export const STATUS = ['scheduled', 'waiting_prompt', 'queued', 'generating', 'revising', 'waiting_agent', 'previewing', 'waiting_review', 'rendering', 'done', 'error'];
+// Trạng thái: planning → scheduled → (waiting_prompt) → queued → generating / revising → (waiting_agent) → previewing → (waiting_review) → rendering → done | error
+export const STATUS = ['planning', 'scheduled', 'waiting_prompt', 'queued', 'generating', 'revising', 'waiting_agent', 'previewing', 'waiting_review', 'rendering', 'done', 'error'];
 // Chế độ: auto (api → claude → manual) | api | claude | manual (= agent: agent bên ngoài tự viết cảnh)
 export const MODES = ['auto', 'api', 'claude', 'manual'];
 
@@ -57,7 +57,7 @@ const jobFile = (id) => path.join(jobDir(id), 'job.json');
 export function readJob(id) {
   try { return JSON.parse(fs.readFileSync(jobFile(id), 'utf8')); } catch { return null; }
 }
-function writeJob(job) {
+export function writeJob(job) {
   job.updatedAt = new Date().toISOString();
   fs.writeFileSync(jobFile(job.id), JSON.stringify(job, null, 2));
   return job;
@@ -74,11 +74,13 @@ export function logTo(job) {
 export function readLog(id, max = 200) {
   try { return fs.readFileSync(path.join(jobDir(id), 'log.txt'), 'utf8').split('\n').filter(Boolean).slice(-max); } catch { return []; }
 }
-function update(id, patch) {
+export function updateJob(id, patch) {
   const cur = readJob(id);
+  if (!cur) throw new Error('Không thấy job ' + id);
   Object.assign(cur, patch);
   return writeJob(cur);
 }
+function update(id, patch) { return updateJob(id, patch); }
 function setStatus(job, status, extra = {}) {
   const cur = readJob(job.id) || job;
   Object.assign(cur, extra, { status });
@@ -272,6 +274,7 @@ function release(id) { try { fs.rmSync(path.join(jobDir(id), '.claim'), { force:
 export async function runJob(id, { force = false } = {}) {
   let job = readJob(id);
   if (!job) throw new Error('Không thấy job ' + id);
+  if (job.status === 'planning') throw new Error('Job đang ở trạng thái planning — hãy hoàn tất bước Style/Kịch bản/Âm thanh và gọi plan_finalize trước.');
   if (job.status === 'waiting_prompt' && !force) return job;
   if (job.status === 'scheduled' && !force && job.runAt && new Date(job.runAt) > new Date()) return job;
   const engine = resolveMode(job.mode);
@@ -408,7 +411,7 @@ export function checkUserNote(v) {
   return n;
 }
 /** Hệ thống dựng PROMPT.md từ job; trả sha để sau biết người dùng có sửa tay file hay không. */
-function writeSystemPrompt(job) {
+export function writeSystemPrompt(job) {
   const text = buildPrompt(job);
   fs.writeFileSync(path.join(jobDir(job.id), 'PROMPT.md'), text);
   return sha(text);
@@ -494,6 +497,7 @@ export function savePrompt(id, { prompt, userNote } = {}) {
 export function approvePrompt(id, { prompt, mode, model, hitlPreview } = {}) {
   let job = readJob(id);
   if (!job) throw new Error('Không thấy job ' + id);
+  if (job.status === 'planning') throw new Error('Job đang ở trạng thái planning — cần hoàn tất context và gọi plan_finalize trước.');
   if (jobActive(id)) throw new Error('Job đang chạy');
   if (prompt !== undefined && prompt !== null) savePrompt(id, { prompt });
   job = readJob(id);
@@ -669,7 +673,7 @@ export function exportOutput(job, log = () => {}) {
   if (!outDir) return null;
   try {
     fs.mkdirSync(outDir, { recursive: true });
-    const base = `${localDate()}-${String(job.templateId).replace(/[^\w-]+/g, '-')}-${slugify(job.content)}`;
+    const base = `${localDate()}-${String(job.templateId || job.kind || 'video').replace(/[^\w-]+/g, '-')}-${slugify(job.content)}`;
     let name = `${base}.mp4`;
     for (let i = 2; fs.existsSync(path.join(outDir, name)); i++) name = `${base}-${i}.mp4`;
     fs.copyFileSync(path.join(jobDir(job.id), 'out.mp4'), path.join(outDir, name));
@@ -699,5 +703,15 @@ export function markStale() {
 
 export function jobPaths(id) {
   const dir = jobDir(id);
-  return { dir, scene: path.join(dir, 'scene'), sceneHtml: path.join(dir, 'scene', 'index.html'), mp4: path.join(dir, 'out.mp4'), preview: path.join(dir, 'preview.jpg'), prompt: path.join(dir, 'PROMPT.md') };
+  return {
+    dir,
+    contextDir: path.join(dir, 'context'),
+    scene: path.join(dir, 'scene'),
+    sceneHtml: path.join(dir, 'scene', 'index.html'),
+    audioSpec: path.join(dir, 'scene', 'audio.json'),
+    brief: path.join(dir, 'brief.json'),
+    mp4: path.join(dir, 'out.mp4'),
+    preview: path.join(dir, 'preview.jpg'),
+    prompt: path.join(dir, 'PROMPT.md'),
+  };
 }
