@@ -7,6 +7,7 @@ import { isCloneVoice } from '../engine/audio/voice-store.mjs';
 import crypto from 'node:crypto';
 import { readGuidanceLang, wrapUntrusted } from '../packs/registry.mjs';
 import { normRatio, dimsOf, safeArea } from '../engine/ratio.mjs';
+import { readJobResearch } from './research.mjs';
 
 /**
  * Luật khung khi job KHÔNG phải 9:16: guidance (143 mẫu) và AUTHORING viết cho khung dọc 1080×1920 — không sửa từng file,
@@ -102,6 +103,10 @@ export function planContextRule(ctx) {
       `### 1. Style & Góc tiếp cận (\`context/01-style.json\`)`,
       `- Loại: \`${s.kind || 'template'}\`${s.templateId ? ` · Mẫu \`${s.templateId}\` (${s.templateTitle || ''})` : ''} · Khung: \`${s.aspect || '9:16'}\` · Thời lượng: \`${s.durationS || 8}s\``,
       ...(s.angle ? [`- Góc tiếp cận đã chốt: ${s.angle}`] : []),
+      ...(s.pacing ? [`- Nhịp độ riêng của video: ${s.pacing}`] : []),
+      ...(s.background ? [`- Bối cảnh / Background riêng: ${s.background}`] : []),
+      ...(s.cameraStyle ? [`- Phong cách góc máy: ${s.cameraStyle}`] : []),
+      ...(s.mood ? [`- Tông cảm xúc: ${s.mood}`] : []),
       ...(s.styleNote ? [`- Lưu ý hình ảnh / tông màu từ người dùng: ${s.styleNote}`] : []),
     );
   }
@@ -110,9 +115,11 @@ export function planContextRule(ctx) {
     parts.push(`### 2. Kịch bản chia cảnh & Lời thoại (\`context/02-script.json\`, ngôn ngữ \`${sc.lang || 'vi'}\`, tổng \`${sc.durationS}s\`)`);
     parts.push('- Thể hiện ĐÚNG các cảnh, mốc giây `fromS → toS`, mô tả hình ảnh, chữ trên màn (`slots`) và lời đọc (`narration`) dưới đây. KHÔNG tự sáng tác lệch ý hay bỏ bớt câu đã duyệt:');
     for (const item of sc.scenes || []) {
+      const camStr = item.camera ? ` | Góc máy: ${item.camera}` : '';
+      const empStr = item.emphasis ? ` | Điểm nhấn: ${item.emphasis}` : '';
       const slotsStr = item.slots && Object.keys(item.slots).length ? ` | Chữ trên màn: ${JSON.stringify(item.slots)}` : '';
       const narStr = item.narration ? ` | Lời đọc: "${item.narration}"` : '';
-      parts.push(`  - **Cảnh ${item.scene ?? ''} (${item.fromS}s → ${item.toS}s):** ${item.visual || ''}${slotsStr}${narStr}`);
+      parts.push(`  - **Cảnh ${item.scene ?? ''} (${item.fromS}s → ${item.toS}s):** ${item.visual || ''}${camStr}${empStr}${slotsStr}${narStr}`);
     }
     if (Array.isArray(sc.assumptions) && sc.assumptions.length) {
       parts.push(`- Giả định đã ghi nhận: ${sc.assumptions.join('; ')}`);
@@ -120,9 +127,9 @@ export function planContextRule(ctx) {
   }
   if (ctx.audio) {
     const a = ctx.audio;
-    parts.push('### 3. Kế hoạch Âm thanh (\`context/03-audio.json\`)');
+    parts.push('### 3. Kế hoạch Âm thanh (`context/03-audio.json`)');
     parts.push(`- Nhạc nền: ${a.music ? `style \`"${a.music.style}"\`, gain \`${a.music.gain ?? -9}\`` : 'KHÔNG nhạc nền (`"music": null`)'}`);
-    parts.push(`- Giọng đọc: ${a.voice ? `\`"${a.voice.id}"\` (engine: \`${a.voice.engine || 'auto'}\`, lang: \`${a.voice.lang || 'vi'}\`) — dùng ĐÚNG các câu \`narration\` ở mục 2 làm \`voice.lines\` trong \`scene/audio.json\`` : 'KHÔNG lời đọc (`"voice": null`)'}`);
+    parts.push(`- Giọng đọc: ${a.voice ? `\`"${a.voice.id}"\` (engine: \`${a.voice.engine || 'auto'}\`, lang: \`${a.voice.lang || 'vi'}\`${a.voice.speed ? `, speed: \`${a.voice.speed}x\`` : ''}) — dùng ĐÚNG các câu \`narration\` ở mục 2 làm \`voice.lines\` trong \`scene/audio.json\`${a.voice.speed ? ` kèm \`"speed": ${a.voice.speed}\`` : ''}` : 'KHÔNG lời đọc (`"voice": null`)'}`);
     if (a.sfx?.enabled === false) {
       parts.push('- Tiếng động (SFX): TẮT (`"sfx": []`)');
     } else if (Array.isArray(a.sfx?.cues) && a.sfx.cues.length) {
@@ -136,7 +143,19 @@ export function planContextRule(ctx) {
   return parts.join('\n');
 }
 
-/** Tuỳ chọn âm thanh người dùng đã chọn (job.audio = {music, voice, sfx}) → luật thêm cho audio.json. */
+/** Khối kết quả Research riêng của video trong jobs/<id>/research/*.json (ưu tiên áp dụng cho nhịp, bối cảnh, góc máy, âm thanh). */
+export function researchContextRule(research) {
+  if (!research?.hasAny || !research.items?.length) return '';
+  const parts = [
+    '\n## Kết quả Research riêng của video này (`research/*.json` — ƯU TIÊN ÁP DỤNG, thắng nhịp/bối cảnh mặc định của guidance khi vẫn giữ contract AUTHORING)',
+  ];
+  for (const item of research.items) {
+    parts.push(`### ${item.title} (\`research/${item.key}.json\`)`);
+    parts.push('```json\n' + JSON.stringify(item.data, null, 2) + '\n```');
+  }
+  parts.push('');
+  return parts.join('\n');
+}
 function audioRule(a, content = '') {
   if (!a || typeof a !== 'object') return '';
   const r = [];
@@ -273,16 +292,22 @@ export function buildPrompt(job) {
   const scaleNote = D === 8
     ? 'Thời lượng 8 giây: bám đúng bảng §6 Dòng thời gian của guidance.'
     : `Thời lượng ${D} giây (guidance viết cho 8 giây): nếu ${D} < 8 thì co các mốc §6 theo tỉ lệ ${D}/8; nếu ${D} > 8 thì làm theo §10 "Khi nội dung dài hơn 8 giây".`;
+  const planCtx = job?.id ? readJobContext(path.join(ROOT, 'jobs', job.id)) : null;
+  const research = job?.id ? readJobResearch(path.join(ROOT, 'jobs', job.id)) : null;
+  const hasCustomPacing = !!(planCtx?.script?.scenes?.length || research?.hasAny);
   const scenes = Math.max(2, Math.round(D / 8));
+  const sceneSplitLine = hasCustomPacing
+    ? '- Chia cảnh và độ dài từng cảnh BÁM ĐÚNG theo kịch bản trong `context/02-script.json` và/hoặc kết quả trong `research/*.json` (không gò cứng vào mốc 6–10 giây/cảnh). Ghi danh sách cảnh vào `brief.json` trường `scenes`.'
+    : `- Chia nội dung thành nhiều cảnh nối nhau (tham khảo khoảng ${scenes} cảnh, linh hoạt độ dài từng cảnh theo nhịp nội dung: cảnh hook mở đầu có thể ngắn 2–4s, cảnh giải thích/điểm nhấn 4–9s). Ghi danh sách cảnh vào \`brief.json\` trường \`scenes\`: \`[{ "from": 0, "to": …, "y": "ý chính", "slots": {…} }, …]\`; mỗi cảnh có ô nội dung riêng theo §3.`;
   const longNote = D > 12 ? `
 
 ## Video dài ${D} giây (${fmt(D)}): nhiều cảnh nối nhau
-Guidance viết cho 1 màn 8 giây. Với ${D} giây, làm theo §10 "Khi nội dung dài hơn 8 giây" của guidance:
-- Chia nội dung thành khoảng ${scenes} cảnh nối nhau, mỗi cảnh 6–10 giây (không cảnh nào < 5s hay > 12s). Ghi danh sách cảnh vào \`brief.json\` trường \`scenes\`: \`[{ "from": 0, "to": 8, "y": "ý chính", "slots": {…} }, …]\`; mỗi cảnh có ô nội dung riêng theo §3.
-- Giữ phần tử xuyên suốt §10 nêu (khung nền, nhãn kênh, băng chạy…) trôi liên tục qua mọi cảnh; chỉ phần nội dung đổi. Chuyển cảnh theo cách §10 mô tả (nếu §10 không nói thì quét/xoá ≤ 0,5s, cùng chất mẫu). CTA/thẻ kết chỉ ở cảnh cuối.
+Guidance viết cho 1 màn 8 giây. Với ${D} giây, làm theo §10 "Khi nội dung dài hơn 8 giây" của guidance (ưu tiên nhịp/bối cảnh riêng trong \`context/\` và \`research/\` nếu có):
+${sceneSplitLine}
+- Giữ phần tử xuyên suốt §10 nêu (khung nền, nhãn kênh, băng chạy…) trôi liên tục qua mọi cảnh; chỉ phần nội dung đổi. Chuyển cảnh theo cách §10 mô tả (nếu §10 không nói thì quét/xoá ≤ 0,4s, cùng chất mẫu). CTA/thẻ kết chỉ ở cảnh cuối.
 - Mỗi khung là HÀM THUẦN của t: tính cảnh hiện tại bằng \`i = cảnh chứa t\`, \`p = (t − from_i)/(to_i − from_i)\`; dựng lại trạng thái từ đầu theo t, KHÔNG cộng dồn biến qua các khung, không phụ thuộc khung trước (engine seek nhảy cóc).
 - Hiệu năng: mỗi lần \`render(t)\` phải xong < 1 giây kể cả ở giây cuối. Không tạo phần tử DOM/mesh mới trong render(t) (dựng sẵn 1 lần, chỉ đổi thuộc tính), không vòng lặp tỉ lệ với t, ẩn (display:none / visible=false) phần tử của cảnh không hiện.
-- Âm thanh: sfx khoảng 1 cái mỗi 1–1,5 giây theo đúng mốc chuyển động; nhạc nền phủ đủ ${D} giây.` : '';
+- Âm thanh: đặt sfx khớp đúng mốc chuyển động/điểm nhấn (mật độ & sắc thái theo \`context/03-audio.json\` hoặc \`research/\` nếu có); nhạc nền phủ đủ ${D} giây.` : '';
   const guidanceBlock = untrusted
     ? `---
 ${wrapUntrusted(guidance, crypto.randomBytes(8).toString('hex'), `GUIDANCE mẫu ${job.templateId}`)}
@@ -295,8 +320,8 @@ ${wrapUntrusted(guidance, crypto.randomBytes(8).toString('hex'), `GUIDANCE mẫu
 ${extraNote}
 """
 ` : '';
-  const planCtx = job?.id ? readJobContext(path.join(ROOT, 'jobs', job.id)) : null;
   const contextBlock = planContextRule(planCtx);
+  const researchBlock = researchContextRule(research);
   const styleLabel = job.kind === 'stick-scene'
     ? `stick-scene "${job.templateTitle || 'Stick Scene — Hoạt hình người que giải thích'}"`
     : `mẫu ${job.templateId} "${job.templateTitle}"`;
@@ -309,7 +334,7 @@ Mày là AI dựng cảnh. Thư mục làm việc hiện tại là thư mục jo
 """
 ${job.content}
 """
-${screenLangRule(lang, picked.lang)}${noteBlock}${contextBlock}
+${screenLangRule(lang, picked.lang)}${noteBlock}${researchBlock}${contextBlock}
 ## Các bước (làm đúng thứ tự)
 1. Đọc kỹ GUIDANCE (dưới) và AUTHORING (dưới).
 2. Rút "ô nội dung" theo §3 của guidance từ nội dung người dùng. ${lang === 'en' ? 'Viết TIẾNG ANH (xem mục "Ngôn ngữ chữ trên màn").' : 'Viết tiếng Việt đủ dấu.'} Ô nào cần số thì TÍNH THẬT (ghi công thức + giả định). Ghi \`brief.json\`:
@@ -347,3 +372,137 @@ ${guidance}
 ${authoring}
 `;
 }
+
+/**
+ * Lọc guidance lấy phần mỹ thuật/nhịp/âm thanh thuần (loại bỏ §2 chọn mẫu, §3 bảng ô brief, §8 code nội bộ, §12 tự kiểm preview.jpg)
+ * và dọn các tham chiếu nội bộ tới AUTHORING / ./lib / brief.json để dùng làm prompt độc lập bên ngoài.
+ */
+function cleanGuidanceForRaw(guidance, D) {
+  const kept = sections(guidance).filter((s) => {
+    if (!s.head) return false; // bỏ YAML frontmatter
+    if (/^## (2|3|8|12)\.\s/.test(s.head)) return false;
+    if (/^## 10\.\s/.test(s.head) && D <= 8) return false;
+    return true;
+  });
+  return join(kept)
+    .replace(/\s*\(AUTHORING\s*§[\d.]+\)/gi, '')
+    .replace(/trong\s+AUTHORING\s*§[\d.]+/gi, '')
+    .replace(/theo\s+AUTHORING\s*§[\d.]+/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Dựng PROMPT_RAW.md — prompt ĐỘC LẬP để dán thẳng vào các chat/video model bên ngoài tạo 1 video hoàn chỉnh.
+ * Hoàn toàn KHÔNG chứa luật nội bộ của LumReels (AUTHORING, VideoScene, ./lib, brief.json…)
+ * và KHÔNG BAO GIỜ được LumReels đọc hay áp dụng khi dựng/render cảnh.
+ */
+export function buildRawPrompt(job) {
+  const picked = pickGuidance(job);
+  const D = job.durationS || 8;
+  const aspect = normRatio(job.aspect);
+  const { width: FW, height: FH } = dimsOf(aspect);
+  const lang = picked?.screen || screenLang(job);
+  const planCtx = job?.id ? readJobContext(path.join(ROOT, 'jobs', job.id)) : null;
+  const research = job?.id ? readJobResearch(path.join(ROOT, 'jobs', job.id)) : null;
+
+  const lines = [
+    `Hãy tạo một video hoàn chỉnh (${aspect}, ${FW}×${FH}, ${D} giây, 30fps) theo đúng bản thiết kế chi tiết dưới đây.`,
+    '',
+    '## 1. Chủ đề & Mục tiêu nội dung',
+    String(job.content || '').trim(),
+    '',
+    '## 2. Thông số xuất video',
+    `- **Tỉ lệ khung hình & độ phân giải:** ${aspect} (${FW}×${FH})`,
+    `- **Thời lượng tổng:** ${D} giây (${fmt(D)}) · **FPS:** 30fps`,
+    `- **Ngôn ngữ hiển thị & lời thoại:** ${lang === 'en' ? 'Tiếng Anh tự nhiên (English — mọi chữ trên màn và nhãn cố định đều bằng tiếng Anh)' : 'Tiếng Việt có dấu chuẩn xác (mọi chữ trên màn, tiêu đề, phụ đề đều bằng tiếng Việt rõ dấu)'}`,
+    aspect === '9:16'
+      ? '- **Vùng an toàn khung dọc (TikTok/Reels/Shorts):** giữ chữ và chi tiết chính trong khoảng 8%–82% chiều cao, chừa lề trái/phải ≥ 5% và tránh góc phải bên dưới để không bị nút giao diện che.'
+      : '- **Vùng an toàn:** chừa lề đều các cạnh, không để chữ hoặc chủ thể chính bị cắt mép.',
+  ];
+
+  // Hướng phong cách riêng từ 01-style.json + userNote
+  const styleBullets = [];
+  if (job.templateTitle) styleBullets.push(`- **Phong cách tham chiếu:** ${job.templateTitle}`);
+  if (planCtx?.style) {
+    const s = planCtx.style;
+    if (s.angle) styleBullets.push(`- **Góc tiếp cận:** ${s.angle}`);
+    if (s.pacing) styleBullets.push(`- **Nhịp độ (Pacing):** ${s.pacing}`);
+    if (s.background) styleBullets.push(`- **Bối cảnh / Background:** ${s.background}`);
+    if (s.cameraStyle) styleBullets.push(`- **Phong cách góc máy:** ${s.cameraStyle}`);
+    if (s.mood) styleBullets.push(`- **Tông cảm xúc:** ${s.mood}`);
+    if (s.styleNote) styleBullets.push(`- **Lưu ý hình ảnh & màu sắc:** ${s.styleNote}`);
+  }
+  if (job.userNote && job.userNote !== planCtx?.style?.styleNote) {
+    styleBullets.push(`- **Yêu cầu bổ sung:** ${String(job.userNote).trim()}`);
+  }
+  if (styleBullets.length) {
+    lines.push('', '## 3. Định hướng mỹ thuật & đạo diễn', ...styleBullets);
+  }
+
+  // Kết quả research riêng (nếu người dùng đã nộp)
+  if (research?.hasAny && research.items?.length) {
+    lines.push('', '## 4. Thông số & định hướng chuyên sâu đã nghiên cứu riêng cho video này');
+    for (const item of research.items) {
+      lines.push(`### ${item.title}`, '```json', JSON.stringify(item.data, null, 2), '```');
+    }
+  }
+
+  // Kịch bản phân cảnh chi tiết (nếu có 02-script.json)
+  if (planCtx?.script?.scenes?.length) {
+    lines.push('', `## Kịch bản phân cảnh chi tiết (tổng ${planCtx.script.durationS || D} giây)`);
+    for (const sc of planCtx.script.scenes) {
+      lines.push(`### Cảnh ${sc.scene ?? ''} (${sc.fromS}s → ${sc.toS}s)`);
+      if (sc.visual) lines.push(`- **Hình ảnh & chuyển động:** ${sc.visual}`);
+      if (sc.camera) lines.push(`- **Góc máy:** ${sc.camera}`);
+      if (sc.emphasis) lines.push(`- **Điểm nhấn:** ${sc.emphasis}`);
+      if (sc.slots && Object.keys(sc.slots).length) {
+        const textLines = Object.entries(sc.slots).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' · ');
+        lines.push(`- **Chữ hiển thị trên màn hình:** ${textLines}`);
+      }
+      if (sc.narration) lines.push(`- **Lời thoại (Voiceover):** "${sc.narration}"`);
+    }
+  }
+
+  // Thiết kế âm thanh
+  lines.push('', '## Âm thanh (Voiceover, Nhạc nền & SFX)');
+  if (planCtx?.audio) {
+    const a = planCtx.audio;
+    lines.push(`- **Nhạc nền:** ${a.music ? `phong cách ${a.music.style} (âm lượng nền nhẹ hơn giọng đọc, tự hạ khi có thoại)` : 'Không dùng nhạc nền'}`);
+    lines.push(`- **Giọng đọc:** ${a.voice ? `${a.voice.id} (${a.voice.lang === 'en' ? 'tiếng Anh' : 'tiếng Việt'}${a.voice.speed ? `, tốc độ đọc ${a.voice.speed}x` : ''}), khớp đúng các câu lời thoại ở từng cảnh` : 'Không có giọng đọc'}`);
+    if (a.sfx?.enabled === false) {
+      lines.push('- **Hiệu ứng tiếng động (SFX):** Tắt');
+    } else if (Array.isArray(a.sfx?.cues) && a.sfx.cues.length) {
+      lines.push('- **Hiệu ứng tiếng động (SFX) theo mốc chuyển động:**');
+      for (const c of a.sfx.cues) {
+        lines.push(`  - ${typeof c.t === 'number' ? `${c.t}s` : 'Đúng mốc'}: \`${c.sfx}\` — ${c.when}`);
+      }
+    }
+  } else {
+    const a = job.audio || {};
+    lines.push(`- **Nhạc nền:** ${a.music === 'none' ? 'Không dùng nhạc nền' : (a.music && a.music !== 'auto' ? `phong cách ${a.music}` : 'Chọn nhạc nền phù hợp phong cách và nhịp video')}`);
+    lines.push(`- **Giọng đọc:** ${a.voice === 'none' ? 'Không có giọng đọc' : (a.voice && a.voice !== 'auto' ? `Giọng ${a.voice}, rõ ràng và khớp nhịp hình` : 'Giọng đọc tự nhiên khớp nhịp hình (nếu phong cách có lời thoại)')}`);
+    lines.push(`- **Hiệu ứng tiếng động (SFX):** ${a.sfx === false ? 'Không dùng SFX' : 'Chèn SFX đúng các mốc chuyển cảnh, hiện chữ và điểm nhấn hành động'}`);
+  }
+
+  // Tinh hoa phong cách từ guidance (đã lọc sạch phần kỹ thuật nội bộ)
+  if (picked?.md) {
+    const cleaned = cleanGuidanceForRaw(picked.md, D);
+    if (cleaned) {
+      lines.push('', '## Tham chiếu phong cách hình ảnh, bố cục & chuyển động', cleaned);
+    }
+  }
+
+  lines.push(
+    '',
+    '## Yêu cầu hoàn thiện',
+    '- Bắt đầu có điểm thu hút thị giác ngay từ giây 0.0 (không mở đầu bằng màn hình đen/trống).',
+    '- Giữ đồng nhất phong cách hình ảnh, ánh sáng, màu sắc và kiểu chữ xuyên suốt toàn bộ video.',
+    '- Mọi chữ trên màn hình phải rõ nét, đủ độ tương phản, không bị cắt mép hay đè lên chủ thể chính.',
+    '- Đồng bộ chặt chẽ giữa hình ảnh chuyển động, chữ hiển thị, lời thoại và hiệu ứng âm thanh.',
+    '',
+  );
+
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+

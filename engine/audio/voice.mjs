@@ -124,8 +124,18 @@ export function edgeVoiceFor(voice) {
   return FEMALE.test(v) ? EDGE.female : EDGE.male;
 }
 
-async function toWav48(src, dst) {
-  const r = await run('ffmpeg', ['-y', '-v', 'error', '-i', src, '-ac', '1', '-ar', String(SR), '-c:a', 'pcm_s16le', dst]);
+/** Chuẩn hoá tốc độ đọc (0.7–1.6, mặc định 1.0). */
+export function normSpeed(v) {
+  if (v === undefined || v === null || v === '') return 1;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0.7 || n > 1.6) throw new Error(`voice.speed "${v}" ngoài khoảng 0.7–1.6`);
+  return Math.round(n * 100) / 100;
+}
+
+async function toWav48(src, dst, speed = 1) {
+  const s = normSpeed(speed);
+  const af = Math.abs(s - 1) >= 0.01 ? ['-af', `atempo=${s}`] : [];
+  const r = await run('ffmpeg', ['-y', '-v', 'error', '-i', src, ...af, '-ac', '1', '-ar', String(SR), '-c:a', 'pcm_s16le', dst]);
   if (r.code !== 0) throw new Error('ffmpeg đổi giọng sang WAV lỗi: ' + r.out.slice(-300));
 }
 /** Cắt lặng đầu/cuối (ngưỡng −40 dBFS, chừa 30 ms) và chuẩn hoá RMS. */
@@ -152,8 +162,9 @@ export function synthVoice(...args) {
   ttsChain = p.catch(() => {});
   return p;
 }
-async function synthVoiceNow(lines, workDir, { engine = 'vieneu', voice = DEFAULT_VOICE, log = console.log, fallback = true } = {}) {
+async function synthVoiceNow(lines, workDir, { engine = 'vieneu', voice = DEFAULT_VOICE, speed = 1, log = console.log, fallback = true } = {}) {
   fs.mkdirSync(workDir, { recursive: true });
+  const spd = normSpeed(speed);
   if (engine === 'vieneu' && isKokoroVoice(voice)) engine = 'kokoro';
   // giọng nhân bản: lỗi rõ ràng nếu đã xoá; cache theo cả đoạn mẫu (refHash)
   const clone = engine === 'vieneu' && isCloneVoice(voice) ? cloneRef(voice) : null;
@@ -161,8 +172,10 @@ async function synthVoiceNow(lines, workDir, { engine = 'vieneu', voice = DEFAUL
   const lang = voiceLang(voice);
   const items = lines.map((l) => {
     const spoken = toSpeech(l.say || l.text, lang);
-    const h = crypto.createHash('sha1').update(`${engine}|${voice}${clone ? '|' + clone.stamp : ''}|${spoken}`).digest('hex').slice(0, 12);
-    return { ...l, spoken, file: path.join(workDir, `voice-${h}.wav`) };
+    const lineSpd = l.speed !== undefined ? normSpeed(l.speed) : spd;
+    const spdTag = Math.abs(lineSpd - 1) >= 0.01 ? `|x${lineSpd}` : '';
+    const h = crypto.createHash('sha1').update(`${engine}|${voice}${clone ? '|' + clone.stamp : ''}${spdTag}|${spoken}`).digest('hex').slice(0, 12);
+    return { ...l, spoken, speed: lineSpd, file: path.join(workDir, `voice-${h}.wav`) };
   });
   const todo = items.filter((it) => !fs.existsSync(it.file));
   const LOCAL = { vieneu: ['VieNeu', 'tts_vieneu.py'], kokoro: ['Kokoro', 'tts_kokoro.py'] }[engine];
@@ -176,7 +189,7 @@ async function synthVoiceNow(lines, workDir, { engine = 'vieneu', voice = DEFAUL
     const r = await run(PY, [path.join(HERE, script), jf], { env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
     let miss = 0;
     for (let i = 0; i < todo.length; i++) {
-      if (fs.existsSync(raw[i].out)) { await toWav48(raw[i].out, todo[i].file); fs.rmSync(raw[i].out, { force: true }); } else miss++;
+      if (fs.existsSync(raw[i].out)) { await toWav48(raw[i].out, todo[i].file, todo[i].speed); fs.rmSync(raw[i].out, { force: true }); } else miss++;
     }
     if (r.code !== 0 || miss) {
       const errs = r.out.split(/\r?\n/).filter((l) => l.includes('"ok": false')).slice(-1).map((l) => l.slice(0, 300)).join(' ');
@@ -190,7 +203,7 @@ async function synthVoiceNow(lines, workDir, { engine = 'vieneu', voice = DEFAUL
     log(`giọng: edge-tts ${ev}: "${it.spoken}"`);
     const r = await run(PY, ['-m', 'edge_tts', '--voice', ev, '--text', it.spoken, '--write-media', mp3], { env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
     if (r.code !== 0 || !fs.existsSync(mp3)) throw new Error(`Không tạo được giọng đọc (${LOCAL ? LOCAL[0] + ' và ' : ''}edge-tts đều lỗi): ` + r.out.slice(-300));
-    await toWav48(mp3, it.file); fs.rmSync(mp3, { force: true });
+    await toWav48(mp3, it.file, it.speed); fs.rmSync(mp3, { force: true });
   }
   const out = [];
   const meta = path.join(workDir, 'voice-meta.json');

@@ -32,7 +32,8 @@ const audioOpts = () => ({ music: opt.music === true ? undefined : opt.music, vo
 
 function usage() {
   console.log(`LumReels CLI
-  make [--template <id>[,<id>…]] --content <file|chuỗi> [--category faceless|ads|multi-style|viet-nam] [--note "dặn thêm"] [--duration 8] [--ratio 9:16] [--mode manual|claude|api|auto] [--model auto|opus|sonnet|haiku] [--guidance-lang auto|vi|en] [--hitl | --handoff | --pause-prompt | --pause-preview] [--at <giờ>] [--json]
+  make [--template <id>[,<id>…]] --content <file|chuỗi> [--name <slug>] [--category faceless|ads|multi-style|viet-nam] [--note "dặn thêm"] [--duration 8] [--ratio 9:16] [--mode manual|claude|api|auto] [--model auto|opus|sonnet|haiku] [--guidance-lang auto|vi|en] [--hitl | --handoff | --pause-prompt | --pause-preview] [--at <giờ>] [--json]
+       --name <slug>          : đặt tên thư mục job ngắn gọn dễ gõ (vd: --name the-nfc → jobs/the-nfc/). Bỏ trống = tự rút slug ngắn từ chủ đề.
        Không truyền --template : vào luồng đồng quyết định từng bước trên terminal (gợi ý 3 style với Enter = 1 Mặc định
                                 → lưu context/00..03 → dựng cảnh → duyệt preview.jpg → xuất MP4).
        --template 009,045,062 : nhiều mẫu (tối đa ${MAX_BATCH}) → 1 job mỗi mẫu, cùng nội dung + tuỳ chọn, chạy lần lượt.
@@ -57,10 +58,14 @@ function usage() {
        --at 2026-11-28T07:00 : hẹn giờ (giờ máy). Job ở trạng thái scheduled; server đang bật tự chạy,
                               hoặc Task Scheduler gọi: node cli.mjs run-due
   hitl <jobId>         mở menu tương tác trên terminal cho job bất kỳ (duyệt prompt / nộp cảnh ngoài / duyệt & sửa preview)
+  research <jobId> [--parts pacing,visual,audio] [--goal "…"] [--force] [--json]
+                       tạo jobs/<jobId>/research/ gồm <phan>.prompt.md (copy đi research) + <phan>.json (khung nộp kết quả)
+  research-check <jobId> [phan] [--skip] [--json]
+                       đọc & kiểm tra kết quả JSON đã dán trong jobs/<jobId>/research/ (--skip: đánh dấu bỏ qua phần đó)
   handoff <jobId> [--revise ["góp ý"]] [--copy] [--open]   bàn giao job cho chatbot / agent khác: xuất prompt + in hướng dẫn từng bước (HANDOFF.md)
                        chưa có cảnh → bước dựng cảnh; --revise (hoặc đã có cảnh) → bước sửa cảnh kèm preview.jpg
-  prompt <jobId> [--copy] [--note "dặn mới" [--force]]       in PROMPT.md (--copy: chép clipboard; --note: đổi lời dặn rồi dựng lại PROMPT.md,
-                       PROMPT.md đã sửa tay thì cần --force vì sẽ mất phần sửa tay)
+  prompt <jobId> [--raw] [--copy] [--note "dặn mới" [--force]]  in PROMPT.md (--raw: in PROMPT_RAW.md tham khảo ngoài; --copy: chép clipboard;
+                       --note: đổi lời dặn rồi dựng lại PROMPT.md + PROMPT_RAW.md, PROMPT.md đã sửa tay cần --force)
   submit <jobId> [file] [--no-preview]                      nộp kết quả bàn giao: tự tìm external-reply.txt (câu trả lời chatbot, tự tách
                        brief.json + audio.json + index.html) hoặc scene/index.html agent ngoài vừa ghi → kiểm tĩnh + chụp preview.jpg
   preview <jobId> [--open]                                  chụp lại preview.jpg (16 khung + kiểm font) và dừng ở waiting_review
@@ -250,6 +255,7 @@ try {
         const H = await import('./generator/cli-hitl.mjs');
         const done = await H.interactivePlan({
           topic: content,
+          name: typeof opt.name === 'string' ? opt.name : undefined,
           category: typeof opt.category === 'string' ? opt.category : undefined,
           ratio: typeof opt.ratio === 'string' ? opt.ratio : undefined,
           durationS: opt.duration === true ? undefined : opt.duration,
@@ -263,6 +269,7 @@ try {
         const { planStart } = await import('./generator/plan.mjs');
         const started = planStart({
           topic: content,
+          name: typeof opt.name === 'string' ? opt.name : undefined,
           category: typeof opt.category === 'string' ? opt.category : undefined,
           ratio: typeof opt.ratio === 'string' ? opt.ratio : undefined,
           durationS: opt.duration === true ? undefined : opt.duration,
@@ -270,10 +277,15 @@ try {
         });
         if (opt.json) out(started);
         else {
-          console.log(`job: ${started.jobId}  trạng thái: planning\nContext: ${started.contextFile}`);
-          console.log('Top 3 style gợi ý:');
-          started.candidates.slice(0, 3).forEach((c, i) => console.log(`  ${i === 0 ? '[1 - Mặc định]' : `[${i + 1}]`} ${c.id} — ${c.name} (${c.aspect})`));
-          console.log(`Tiếp tục tương tác trên terminal: node cli.mjs hitl ${started.jobId}`);
+          console.log(`job: ${started.jobId}  trạng thái: planning (bước: ${started.currentStep})\nContext: ${started.contextFile}`);
+          if (started.currentStep === 'research') {
+            console.log(`Tạo bộ prompt research: node cli.mjs research ${started.jobId}`);
+            console.log(`Hoặc tiếp tục tương tác: node cli.mjs hitl ${started.jobId}`);
+          } else {
+            console.log('Top 3 style gợi ý:');
+            (started.candidates || []).slice(0, 3).forEach((c, i) => console.log(`  ${i === 0 ? '[1 - Mặc định]' : `[${i + 1}]`} ${c.id} — ${c.name} (${c.aspect})`));
+            console.log(`Tiếp tục tương tác trên terminal: node cli.mjs hitl ${started.jobId}`);
+          }
         }
         process.exit(0);
       }
@@ -286,7 +298,7 @@ try {
     const mode = opt.mode || process.env.VIDEOAI_CLI_MODE || ((isInteractive || opt['pause-preview']) ? 'auto' : 'manual');
     const ids = parseTemplateIds(String(opt.template));
     const input = {
-      content, userNote, hitl: { prompt: stopPrompt, preview: stopPreview },
+      content, name: typeof opt.name === 'string' ? opt.name : undefined, userNote, hitl: { prompt: stopPrompt, preview: stopPreview },
       durationS: opt.duration === true ? undefined : opt.duration, aspect: typeof opt.ratio === 'string' ? opt.ratio : undefined,
       mode, model: typeof opt.model === 'string' ? opt.model : undefined, runAt: opt.at, source: 'cli',
       guidanceLang: typeof opt['guidance-lang'] === 'string' ? opt['guidance-lang'] : undefined,
@@ -459,9 +471,19 @@ ${res.warnings.length} cảnh báo âm thanh (xem trên)` : ''}`);
     if (opt.external) { console.error(`Dùng: node cli.mjs handoff ${id}  (xuất prompt + hướng dẫn từng bước cho chatbot / agent khác)`); process.exit(2); }
     if (typeof opt.note === 'string') setUserNote(id, readContent(opt.note), { force: !!opt.force });
     const H = await import('./generator/cli-hitl.mjs');
+    if (opt.raw) {
+      const p = jobPaths(id);
+      if (!fs.existsSync(p.promptRaw)) { console.error(`Job "${id}" chưa có PROMPT_RAW.md`); process.exit(1); }
+      const rawText = fs.readFileSync(p.promptRaw, 'utf8');
+      const copied = opt.copy ? H.copyClipboard(rawText) : false;
+      if (opt.json) out({ jobId: id, file: p.promptRaw, copied, promptRaw: rawText });
+      else if (opt.copy && !opt.print) console.log(`Đã copy ${p.promptRaw} vào clipboard (${rawText.length} ký tự).`);
+      else console.log(rawText);
+      process.exit(0);
+    }
     const pr = readPrompt(id);
     const copied = opt.copy ? H.copyClipboard(pr.prompt) : false;
-    if (opt.json) out({ jobId: id, file: jobPaths(id).prompt, copied, prompt: pr.prompt });
+    if (opt.json) out({ jobId: id, file: jobPaths(id).prompt, promptRawFile: jobPaths(id).promptRaw, copied, prompt: pr.prompt });
     else if (opt.copy && !opt.print) console.log(`Đã copy ${jobPaths(id).prompt} vào clipboard (${pr.prompt.length} ký tự).`);
     else console.log(pr.prompt);
   } else if (cmd === 'handoff') {
@@ -546,6 +568,37 @@ ${res.warnings.length} cảnh báo âm thanh (xem trên)` : ''}`);
       console.log(`Duyệt & xuất MP4: node cli.mjs render ${id}`);
     }
     process.exit((done.reviseError || done.error) ? 1 : 0);
+  } else if (cmd === 'research') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    const { planResearchInit } = await import('./generator/plan.mjs');
+    const { defaultResearchFactors } = await import('./generator/research.mjs');
+    const job = readJob(pos[0]);
+    if (!job) { console.error('Không thấy job ' + pos[0]); process.exit(1); }
+    const goal = typeof opt.goal === 'string' ? readContent(opt.goal) : (job.plan?.topic || job.content);
+    const partKeys = typeof opt.parts === 'string' ? opt.parts.split(/[\s,;]+/).filter(Boolean) : ['pacing', 'visual', 'audio'];
+    const r = planResearchInit({ jobId: job.id, goal, factors: defaultResearchFactors(goal, job, partKeys), force: !!opt.force });
+    if (opt.json) out(r);
+    else {
+      console.log(`Đã tạo bộ research cho job "${job.id}" tại: ${r.researchDir}`);
+      for (const f of r.factors) {
+        console.log(`  • ${f.key.padEnd(12)} [${f.status.toUpperCase()}]  prompt: ${f.promptFile}`);
+        console.log(`    ${''.padEnd(12)}           nộp JSON: ${f.dataFile}`);
+      }
+      console.log(`Xong phần nào dán JSON vào file tương ứng rồi kiểm: node cli.mjs research-check ${job.id} <phan>`);
+    }
+    process.exit(0);
+  } else if (cmd === 'research-check') {
+    if (!pos[0]) { usage(); process.exit(2); }
+    const { planResearchCollect } = await import('./generator/plan.mjs');
+    const r = planResearchCollect({ jobId: pos[0], part: pos[1], skip: !!opt.skip });
+    if (opt.json) out(r);
+    else {
+      console.log(`Research job "${r.jobId}": done=[${r.done.join(', ')}]  pending=[${r.pending.join(', ')}]${r.skipped.length ? `  skipped=[${r.skipped.join(', ')}]` : ''}`);
+      for (const c of r.collected) console.log(`  ✓ ${c.key}: ${c.status}`);
+      for (const e of r.errors) console.log(`  ✗ ${e.key}: ${e.error}`);
+      if (r.allFinished) console.log('Đã xong toàn bộ research! Kết quả sẽ tự động được nhúng vào PROMPT.md.');
+    }
+    process.exit(r.ok ? 0 : 1);
   } else if (cmd === 'rm') {
     if (!pos[0]) { usage(); process.exit(2); }
     if (!deleteJob(pos[0])) { console.error('Không thấy job ' + pos[0]); process.exit(1); }

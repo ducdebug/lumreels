@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { config, resolveModel } from './config.mjs';
-import { buildPrompt, pickGuidance, normGuidanceLang } from './prompt.mjs';
+import { buildPrompt, buildRawPrompt, pickGuidance, normGuidanceLang } from './prompt.mjs';
 import { runClaude, findClaude } from './claude.mjs';
 import { runApi, authMessage } from './api.mjs';
 import { cachedCheck } from './user-key.mjs';
@@ -124,7 +124,61 @@ export function fmtDuration(s) {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-/** Tạo job. input = {templateId, content, userNote?, hitl?, durationS=8, aspect='9:16' (| ratio: 9:16 · 16:9 · 4:3 · 3:4), mode, runAt?, source?, guidanceLang?: auto|vi|en} */
+const SLUG_FILLERS_VI = new Set([
+  'toi', 'minh', 'ban', 'em', 'anh', 'chi', 'muon', 'can', 'hay', 'giup', 'lam', 'tao', 'dung',
+  'mot', '1', 'video', 'clip', 'reel', 'reels', 'tiktok', 'shorts', 'youtube', 'ngan',
+  've', 'cho', 'cua', 'chu', 'de', 'co', 'che', 'hoat', 'dong', 'giai', 'thich', 'nguyen', 'ly',
+  'dieu', 'gi', 'xay', 'ra', 'khi', 'vi', 'sao', 'tai', 'nhu', 'nao', 'cach',
+]);
+const SLUG_FILLERS_EN = new Set([
+  'make', 'create', 'video', 'clip', 'reel', 'reels', 'tiktok', 'shorts', 'youtube', 'short',
+  'about', 'how', 'why', 'what', 'a', 'an', 'the', 'of', 'for', 'to', 'in', 'on', 'is', 'does',
+]);
+
+/** Chuẩn hoá 1 chuỗi thành slug ASCII ngắn (a-z, 0-9, '-'). */
+export function slugify(s, max = 40) {
+  return String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max).replace(/-+$/, '') || 'video';
+}
+
+/**
+ * Sinh tên thư mục job ngắn gọn, dễ gõ trong jobs/ (vd: "the-nfc", "lo-vi-song"; trùng → "the-nfc-2").
+ * - Nếu truyền `name` tường minh: chuẩn hoá giữ nguyên ý người đặt (tối đa 40 ký tự).
+ * - Nếu không: rút 3–4 từ khoá chính từ chủ đề/nội dung (tối đa `max` ký tự, cắt gọn theo từ).
+ */
+export function makeJobSlug(sourceText, { name, fallback = 'video', max = 24 } = {}) {
+  let base = '';
+  if (name !== undefined && name !== null && String(name).trim() !== '') {
+    const cleaned = String(name).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd')
+      .toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '');
+    if (!cleaned || !/^[\w-]{1,40}$/.test(cleaned)) throw new Error(`Tên job "${name}" không hợp lệ (chỉ dùng chữ/số/gạch ngang).`);
+    base = cleaned;
+  } else {
+    const firstLine = String(sourceText ?? '').split(/\r?\n/)[0]; // ưu tiên dòng đầu / tiêu đề
+    const isVi = /[ăâđêôơưạảãấầẩẫậắằẳẵặẹẻẽếềểễệỉĩịọỏõốồổỗộớờởỡợụủũứừửữựỳỵỷỹ]/i.test(firstLine);
+    const fillers = isVi ? SLUG_FILLERS_VI : SLUG_FILLERS_EN;
+    const norm = firstLine
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[đĐ]/g, 'd')
+      .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const rawWords = norm.split(/\s+/).filter(Boolean);
+    const meaningful = rawWords.filter((w) => !fillers.has(w));
+    const words = meaningful.length >= 2 ? meaningful : rawWords;
+    const picked = [];
+    let len = 0;
+    for (const w of words) {
+      const add = (picked.length ? 1 : 0) + w.length;
+      if (picked.length >= 4 || (picked.length > 0 && len + add > max)) break;
+      picked.push(w);
+      len += add;
+    }
+    base = picked.join('-').slice(0, max).replace(/-+$/, '') || slugify(fallback, max);
+  }
+  let id = base;
+  for (let n = 2; fs.existsSync(path.join(JOBS, id)); n++) id = `${base}-${n}`;
+  return id;
+}
+
+/** Tạo job. input = {templateId, content, name?, userNote?, hitl?, durationS=8, aspect='9:16' (| ratio: 9:16 · 16:9 · 4:3 · 3:4), mode, runAt?, source?, guidanceLang?: auto|vi|en} */
 export function createJob(input) {
   const raw = String(input.templateId || '').trim();
   const t = resolveTemplate(raw);
@@ -146,10 +200,9 @@ export function createJob(input) {
   const audio = normalizeAudioPrefs(input.audio); // {music, voice, sfx} — xem engine/audio/prefs.mjs
   const guidanceLang = normGuidanceLang(input.guidanceLang); // bản guidance AI đọc: auto (theo ngôn ngữ nội dung) | vi | en
   const model = resolveModel(input.model, tpl.technique); // auto → Opus (3D/shader) | Sonnet (2D)
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(2, 14);
-  // mẫu gói: mã tham chiếu có "." và "/" → id job dùng 6 hex đầu sha256(mã), vẫn khớp ^[\w-]{1,80}$
+  // mẫu gói: mã tham chiếu có "." và "/" → fallback dùng 6 hex đầu sha256(mã)
   const tag = t.source === 'builtin' ? templateId : 'p' + crypto.createHash('sha256').update(templateId).digest('hex').slice(0, 6);
-  const id = `${stamp}-${tag}-${crypto.randomBytes(2).toString('hex')}`;
+  const id = makeJobSlug(content, { name: input.name, fallback: `job-${tag}` });
   const dir = path.join(JOBS, id);
   fs.mkdirSync(path.join(dir, 'scene'), { recursive: true });
   const sheet = t.source === 'builtin' ? refSheetPath(templateId) : null; // L10: không đưa ảnh của gói cho AI
@@ -221,7 +274,11 @@ export function validateBatch(input) {
 export function createJobs(input) {
   const ids = validateBatch(input);
   const { templateIds: _ignored, ...common } = input;
-  return ids.map((templateId) => createJob({ ...common, templateId }));
+  return ids.map((templateId) => createJob({
+    ...common,
+    templateId,
+    ...(ids.length > 1 && common.name ? { name: `${common.name}-${templateId.replace(/[^\w-]+/g, '-')}` } : {}),
+  }));
 }
 
 /** Kích thước khung của job (job cũ không có aspect → 9:16). */
@@ -410,10 +467,13 @@ export function checkUserNote(v) {
   if (n.length > MAX_NOTE) throw new Error(`Ghi chú bổ sung quá dài (tối đa ${MAX_NOTE} ký tự)`);
   return n;
 }
-/** Hệ thống dựng PROMPT.md từ job; trả sha để sau biết người dùng có sửa tay file hay không. */
+/** Hệ thống dựng PROMPT.md từ job (và xuất kèm PROMPT_RAW.md chỉ để tham khảo ngoài, không dùng trong LumReels); trả sha của PROMPT.md. */
 export function writeSystemPrompt(job) {
+  const dir = jobDir(job.id);
   const text = buildPrompt(job);
-  fs.writeFileSync(path.join(jobDir(job.id), 'PROMPT.md'), text);
+  fs.writeFileSync(path.join(dir, 'PROMPT.md'), text);
+  // PROMPT_RAW.md: prompt độc lập để dán vào chat/video model bên ngoài — tuyệt đối không được LumReels đọc hay áp dụng
+  fs.writeFileSync(path.join(dir, 'PROMPT_RAW.md'), buildRawPrompt(job));
   return sha(text);
 }
 /** PROMPT.md đã bị sửa tay (qua savePrompt hay mở file sửa trực tiếp) kể từ lần hệ thống dựng gần nhất? Job cũ không có sha → coi như chưa. */
@@ -658,10 +718,6 @@ export async function renderJob(id, { quality = 'looks', audio, claimed = false 
   }
 }
 
-function slugify(s, max = 40) {
-  return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[đĐ]/g, 'd')
-    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max).replace(/-+$/, '') || 'video';
-}
 function localDate(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
@@ -706,6 +762,7 @@ export function jobPaths(id) {
   return {
     dir,
     contextDir: path.join(dir, 'context'),
+    researchDir: path.join(dir, 'research'),
     scene: path.join(dir, 'scene'),
     sceneHtml: path.join(dir, 'scene', 'index.html'),
     audioSpec: path.join(dir, 'scene', 'audio.json'),
@@ -713,5 +770,6 @@ export function jobPaths(id) {
     mp4: path.join(dir, 'out.mp4'),
     preview: path.join(dir, 'preview.jpg'),
     prompt: path.join(dir, 'PROMPT.md'),
+    promptRaw: path.join(dir, 'PROMPT_RAW.md'),
   };
 }

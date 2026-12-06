@@ -162,6 +162,40 @@ const DEFS = {
   } },
   hiss: { desc: 'xì hơi (0,7s)', f: (r) => mul(filt(noise(0.7, r), 'hp', 3500), (t) => Math.min(1, t / 0.02) * Math.exp(-t / 0.25)) },
   beep: { desc: 'bíp điện tử ngắn (0,15s)', lvl: -7, f: () => osc(0.15, 1000, { wave: 'soft', amp: envADSR(0.003, 0.01, 0.8, 0.02, 0.11) }) },
+  buzzer: { desc: 'còi báo lỗi hài kiểu game show "ÈÈÈ!" (0,65s)', lvl: -3, f: () => {
+    const d = 0.65;
+    const base = sum(d, [
+      [osc(d, 138, { wave: 'saw', amp: envADSR(0.008, 0.04, 0.85, 0.12, 0.48) })],
+      [osc(d, 146, { wave: 'square', amp: envADSR(0.008, 0.04, 0.65, 0.12, 0.48) }), 0, 0.65],
+      [osc(d, 207, { wave: 'saw', amp: envADSR(0.01, 0.05, 0.45, 0.1, 0.45) }), 0, 0.35],
+    ]);
+    return filt(softclip(base, 2.2), 'bp', 750, 0.65);
+  } },
+  alarm: { desc: 'còi báo động lỗi kép 2 nhịp (0,55s)', lvl: -5, f: () => {
+    const pulse = (f) => osc(0.18, f, { wave: 'square', amp: envADSR(0.004, 0.01, 0.85, 0.025, 0.14) });
+    return filt(sum(0.55, [[pulse(880), 0], [pulse(660), 0.24]]), 'lp', 3600);
+  } },
+  'record-scratch': { desc: 'cào đĩa khựng đột ngột hài hước (0,42s)', lvl: -2, f: (r) => {
+    const d = 0.42;
+    const s1 = fm(0.16, sweep(420, 1650, 0.15, 0.7), 1.9, (t) => 5 * Math.sin(Math.PI * t / 0.16), envBell(0.16, 0.5, 1.2));
+    const s2 = fm(0.24, sweep(1700, 180, 0.23, 0.8), 1.7, (t) => 6 * Math.exp(-t / 0.12), envAD(0.005, 0.11));
+    const grit = mul(filt(noise(d, r), 'bp', 2400, 1.4), envBell(d, 0.45, 1.3));
+    return filt(softclip(sum(d, [[s1, 0, 0.9], [s2, 0.15, 1], [grit, 0, 0.35]]), 1.8), 'lp', 5500);
+  } },
+  'vine-boom': { desc: 'cú trầm chốt mạnh kiểu meme/TikTok (1,1s)', f: (r) => {
+    const d = 1.1;
+    const sub = osc(d, sweep(130, 34, 0.55, 0.45), { amp: envAD(0.003, 0.38) });
+    const punch = osc(0.12, sweep(280, 55, 0.08), { amp: envAD(0.001, 0.04) });
+    const crack = mul(filt(noise(0.08, r), 'lp', 1800), exp(0.018));
+    return withVerb(softclip(sum(d, [[sub, 0, 1], [punch, 0, 0.7], [crack, 0, 0.45]]), 2.4), { room: 0.75, damp: 0.65, tail: 0.6 }, 0.22);
+  } },
+  boing: { desc: 'lò xo bật "boing" hài nhẹ (0,55s)', lvl: -3, f: () => {
+    const d = 0.55;
+    return osc(d, (t) => (180 + 260 * Math.pow(Math.min(1, t / 0.35), 0.7)) * (1 + 0.14 * Math.sin(2 * Math.PI * 16 * t)), {
+      wave: 'soft',
+      amp: envAD(0.004, 0.22),
+    });
+  } },
 };
 
 export const SFX_NAMES = Object.keys(DEFS);

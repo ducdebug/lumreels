@@ -17,7 +17,7 @@ import {
 } from '../generator/jobs.mjs';
 import { formatIssueLines } from '../generator/hitl.mjs';
 import { writeHandoff, collectHandoff } from '../generator/handoff.mjs';
-import { planStart, planStep, planFinalize, recordPreviewShown, assertPreviewGate } from '../generator/plan.mjs';
+import { planStart, planStep, planFinalize, planResearchInit, planResearchCollect, recordPreviewShown, assertPreviewGate } from '../generator/plan.mjs';
 import { copyClipboard } from '../generator/cli-hitl.mjs';
 import { rewriteScript } from '../generator/rewrite.mjs';
 import { reAudio, listVersions, saveAudioSpec } from '../generator/audio-job.mjs';
@@ -84,10 +84,14 @@ const INSTRUCTIONS = [
   'LumReels dựng video ngắn theo phong cách hai người cùng đạo diễn (đồng quyết định từng bước qua context/ + Step Gate).',
   '',
   '1. LUỒNG MẶC ĐỊNH (khi người dùng nêu ý tưởng/chủ đề làm video, vd "muốn làm 1 video về lò vi sóng", mà KHÔNG nói "tự làm hết đi / đừng hỏi"):',
-  '   - Bước 0: Gọi `plan_start({ topic })` → tạo `jobs/<id>/context/00-topic.md` + nhận ứng viên style kèm `fit`/`notFit` + `stepToken`.',
-  '   - Bước 1 (Style): Tự lọc ra 3–4 style hợp nhất (loại mẫu kỵ trong `notFit`), đánh dấu phương án tốt nhất là `[1 - Mặc định]`, trình bày ngắn gọn và DỪNG ĐỢI người dùng phản hồi. Khi người dùng trả lời → gọi `plan_step({ jobId, step: "style", stepToken, userConfirmed: true, userReply, data })` → lưu `context/01-style.json` + nhận §1–§3 của mẫu.',
-  '   - Bước 2 (Kịch bản): Dựa vào §3 Ô nội dung vừa nhận, đề xuất kịch bản chia cảnh + chữ trên màn + lời đọc kèm `[Mặc định: Duyệt kịch bản này]` và DỪNG ĐỢI phản hồi. Khi người dùng chốt/góp ý → cập nhật đúng ý rồi gọi `plan_step({ ..., step: "script", data })` → lưu `context/02-script.json` (+ `brief.json`) + nhận danh mục Giọng đọc/Nhạc/SFX.',
-  '   - Bước 3 (Âm thanh): Đề xuất `[1 - Mặc định]` (giọng + nhạc + kế hoạch SFX khớp cảnh) + 1–2 phương án thay thế, DỪNG ĐỢI phản hồi. Khi người dùng chốt → gọi `plan_step({ ..., step: "audio", data })` → lưu `context/03-audio.json`.',
+  '   - Bước 0 (Khởi tạo & Research — BẮT BUỘC MẶC ĐỊNH):',
+  '     1) Gọi `plan_start({ topic, name? })` → tạo job tên ngắn dễ gõ (`jobs/<slug>/context/00-topic.md`). Lúc này job đang ở Step Gate `research` (chưa mở bước Style).',
+  '     2) Ngay trong cùng lượt đó, tự phân tích **2–4 yếu tố cần research riêng cho video này** (vd: pacing & hook mở đầu, bối cảnh/background & góc máy, tốc độ giọng & sắc thái SFX, hoặc yếu tố đặc thù của chủ đề — mỗi video 1 bộ riêng, không hardcode chung) rồi GỌI NGAY `research_init({ jobId, goal, factors })` để tạo các file `jobs/<slug>/research/<phan>.prompt.md` + khung `<phan>.json`.',
+  '     3) Trình bày ngắn gọn cho người dùng các file `.prompt.md` + `.json` vừa tạo cùng 3 lựa chọn nhanh: (a) Tự đi research ngoài rồi nhắn `"phần <phan> của job <slug> đã hoàn thành"`, (b) Nhắn `"AI tự lo"` để chính bạn tự research & điền luôn JSON giúp họ, hoặc (c) Nhắn `"bỏ qua"` để đi thẳng sang chọn Style — rồi **DỪNG ĐỢI**.',
+  '     4) Khi người dùng báo xong → gọi `research_collect({ jobId, part? })`. Khi họ nói `"AI tự lo"` (hết hoặc 1 phần) → tự nghiên cứu rồi gọi `research_collect({ jobId, part?, data })` để điền thẳng JSON vào file. Khi họ nói `"bỏ qua"` → gọi `research_collect({ jobId, skip: true })`. Đủ hết (hoặc bỏ qua) hệ thống tự mở khoá bước Style + trả `stepToken` + `candidates`.',
+  '   - Bước 1 (Style): Dựa trên kết quả research vừa thu (+ `candidates` vừa mở khoá), lọc 3–4 style hợp nhất (loại mẫu kỵ trong `notFit`), đánh dấu phương án tốt nhất là `[1 - Mặc định]`, trình bày ngắn gọn và DỪNG ĐỢI người dùng phản hồi. Khi người dùng trả lời → gọi `plan_step({ jobId, step: "style", stepToken, userConfirmed: true, userReply, data })` → lưu `context/01-style.json` + nhận §1–§3 của mẫu.',
+  '   - Bước 2 (Kịch bản): Dựa vào §3 Ô nội dung vừa nhận (+ kết quả `research/*.json` nếu có), đề xuất kịch bản chia cảnh + chữ trên màn + lời đọc kèm `[Mặc định: Duyệt kịch bản này]` và DỪNG ĐỢI phản hồi. Khi người dùng chốt/góp ý → cập nhật đúng ý rồi gọi `plan_step({ ..., step: "script", data })` → lưu `context/02-script.json` (+ `brief.json`) + nhận danh mục Giọng đọc/Nhạc/SFX.',
+  '   - Bước 3 (Âm thanh): Đề xuất `[1 - Mặc định]` (giọng + tốc độ `speed` nếu cần + nhạc + kế hoạch SFX khớp cảnh) + 1–2 phương án thay thế, DỪNG ĐỢI phản hồi. Khi người dùng chốt → gọi `plan_step({ ..., step: "audio", data })` → lưu `context/03-audio.json`.',
   '   - Bước 4 (Dựng cảnh & Preview): Gọi `plan_finalize({ jobId })` → biên dịch `brief.json` + `PROMPT.md` + `scene/audio.json` khung sườn → dựng cảnh (`submit_scene` hoặc `approve_and_run`) → gọi `preview_job` → cho người dùng xem `preview.jpg` + kết quả kiểm lỗi kèm `[Mặc định: Xuất MP4 luôn]` và DỪNG ĐỢI người dùng duyệt trước khi gọi `render_job`.',
   '   - Cho phép lùi bước bất kỳ lúc nào: nếu người dùng đổi ý muốn đổi style hoặc sửa kịch bản ở bước sau, gọi lại `plan_step` với `step: "style"` hoặc `"script"` bằng `stepToken` hiện tại.',
   '',
@@ -123,19 +127,66 @@ function handoffInfo(h) {
 server.registerTool('plan_start', {
   title: 'Bắt đầu lên kế hoạch video từng bước',
   description: [
-    'Khởi tạo hồ sơ job ở trạng thái planning, ghi jobs/<jobId>/context/00-topic.md, và trả danh sách ứng viên style (gồm mục Hợp / Không hợp + stick-scene) kèm stepToken cho bước "style".',
-    'LUÔN dùng tool này làm bước đầu mặc định khi người dùng nêu ý tưởng/chủ đề làm video (trừ khi họ yêu cầu chạy thẳng khỏi hỏi).',
-    'Sau khi gọi tool này: lọc ra 3–4 style hợp nhất, đánh dấu [1 - Mặc định], trình bày ngắn gọn cho người dùng rồi DỪNG ĐỢI phản hồi (CHƯA được gọi plan_step ngay trong cùng lượt).',
+    'Khởi tạo hồ sơ job với tên ngắn gọn (jobs/<slug>/context/00-topic.md) ở chặng Research trước khi chọn Style.',
+    'LUÔN dùng tool này làm bước đầu mặc định khi người dùng nêu ý tưởng/chủ đề làm video.',
+    'Mặc định (skipResearch=false): bước Style ĐANG BỊ KHOÁ cho tới khi bạn gọi research_init({ jobId, goal, factors }) để tạo prompt + khung JSON cho người dùng đi research ngoài, rồi thu kết quả bằng research_collect (hoặc skip=true nếu người dùng chủ động bảo bỏ qua research).',
+    'Chỉ truyền skipResearch=true khi người dùng chủ động nói rõ "bỏ qua research / khỏi cần research" ngay từ đầu.',
   ].join(' '),
   inputSchema: {
     topic: z.string().min(3).max(4000).describe('Chủ đề hoặc yêu cầu gốc của người dùng (vd "muốn làm 1 video về lò vi sóng").'),
+    name: z.string().max(40).optional().describe('Tên ngắn cho thư mục job (vd "the-nfc", "lo-vi-song"). Bỏ trống = tự sinh slug ngắn gọn từ chủ đề.'),
     category: z.enum(['faceless', 'ads', 'multi-style', 'viet-nam']).optional().describe('Nhóm mẫu nếu người dùng nêu rõ.'),
     ratio: z.enum(['9:16', '16:9', '4:3', '3:4']).optional().describe('Tỉ lệ khung hình mong muốn nếu người dùng nêu sẵn (mặc định 9:16).'),
     durationS: z.union([z.number().min(3).max(MAX_DURATION_S), z.string().regex(/^\s*\d{1,4}\s*s?\s*$|^\s*\d{1,2}:[0-5]\d\s*$/)]).optional().describe('Thời lượng mong muốn nếu người dùng nêu sẵn.'),
+    skipResearch: z.boolean().default(false).describe('Chỉ đặt true khi người dùng chủ động yêu cầu bỏ qua bước research ngoài.'),
   },
-}, async ({ topic, category, ratio, durationS }) => {
+}, async ({ topic, name, category, ratio, durationS, skipResearch }) => {
   try {
-    return { content: [json(planStart({ topic, category, ratio, durationS, source: 'mcp' }))] };
+    return { content: [json(planStart({ topic, name, category, ratio, durationS, skipResearch, source: 'mcp' }))] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('research_init', {
+  title: 'Tạo bộ prompt & khung JSON research cho 1 job',
+  description: [
+    'Phân tích các yếu tố cần tìm hiểu riêng cho video này (vd: pacing, visual, audio, highlight-scene…) rồi tạo sẵn thư mục jobs/<jobId>/research/ gồm <phan>.prompt.md (prompt copy dán sang AI bên ngoài) và <phan>.json (khung JSON sẵn để người dùng dán kết quả ngược lại).',
+    'Mỗi video có danh sách yếu tố và khung JSON riêng phù hợp mục tiêu — không hardcode chung một khuôn.',
+    'Sau khi gọi tool này: liệt kê ngắn gọn các file prompt + file JSON cần nộp rồi DỪNG ĐỢI người dùng báo xong.',
+  ].join(' '),
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/).describe('Tên/mã job ngắn (vd "the-nfc").'),
+    goal: z.string().min(3).max(2000).optional().describe('Mục tiêu video cần research (bỏ trống = lấy topic của job).'),
+    factors: z.array(z.object({
+      key: z.string().min(1).max(32).describe('Mã ngắn dễ gõ cho phần này (vd "pacing", "visual", "audio", "hook").'),
+      title: z.string().min(2).max(160).describe('Tiêu đề dễ hiểu của phần research.'),
+      why: z.string().max(400).optional().describe('Vì sao yếu tố này quan trọng với riêng video này.'),
+      questions: z.array(z.string().min(3).max(400)).min(1).max(8).describe('Các câu hỏi cụ thể để AI bên ngoài research.'),
+      template: z.record(z.string(), z.any()).optional().describe('Khung JSON mẫu (các trường trống/null) để AI bên ngoài điền đúng cấu trúc vào <key>.json.'),
+    })).min(1).max(8).optional().describe('Danh sách yếu tố cần research riêng cho video này. Bỏ trống = bộ khởi đầu 3 phần pacing/visual/audio.'),
+    force: z.boolean().default(false).describe('true = ghi đè cả file JSON đã nộp.'),
+  },
+}, async ({ jobId, goal, factors, force }) => {
+  try {
+    return { content: [json(planResearchInit({ jobId, goal, factors, force }))] };
+  } catch (e) { return fail(e.message); }
+});
+
+server.registerTool('research_collect', {
+  title: 'Đọc hoặc AI tự điền kết quả JSON research',
+  description: [
+    'Gọi khi: (1) người dùng báo đã nộp 1 phần hoặc toàn bộ research (vd "phần pacing của job the-nfc đã hoàn thành"), (2) người dùng tin tưởng bảo "AI tự lo" (truyền `data` để AI tự điền chuẩn JSON vào <phan>.json giúp họ), hoặc (3) người dùng bảo "bỏ qua research" (`skip: true`).',
+    'Khi tất cả các phần đã done/skipped, hệ thống tự mở khoá bước Style và trả `stepToken` + `candidates`.',
+    'Kết quả research đã nộp sẽ tự động được nhúng vào cả PROMPT.md và PROMPT_RAW.md.',
+  ].join(' '),
+  inputSchema: {
+    jobId: z.string().regex(/^[\w-]{1,80}$/).describe('Tên/mã job (vd "the-nfc").'),
+    part: z.string().max(40).optional().describe('Tên phần (vd "pacing", "visual", "audio"). Bỏ trống = xử lý tất cả các phần.'),
+    data: z.record(z.string(), z.any()).optional().describe('Dùng khi người dùng bảo "AI tự lo": truyền object JSON cho `part` đó, hoặc map `{ pacing: {...}, visual: {...} }` khi bỏ trống `part` để AI tự điền thẳng vào file .json.'),
+    skip: z.boolean().default(false).describe('true = đánh dấu phần `part` (hoặc toàn bộ nếu bỏ trống `part`) là bỏ qua.'),
+  },
+}, async ({ jobId, part, data, skip }) => {
+  try {
+    return { content: [json(planResearchCollect({ jobId, part, data, skip }))] };
   } catch (e) { return fail(e.message); }
 });
 
@@ -152,7 +203,7 @@ server.registerTool('plan_step', {
     stepToken: z.string().min(4).max(64).describe('Mã stepToken nhận từ plan_start hoặc lần plan_step liền trước.'),
     userConfirmed: z.boolean().describe('Bắt buộc true — xác nhận người dùng ĐÃ phản hồi ở lượt trước.'),
     userReply: z.string().min(1).max(1000).describe('Tóm tắt nguyên ý phản hồi của người dùng (vd "ok", "1", "thêm ý đừng bỏ giấy bạc vào lò") để lưu vào log.txt.'),
-    data: z.record(z.string(), z.any()).describe('Dữ liệu quyết định: style={kind, templateId, aspect, durationS, angle, styleNote?, pickedFrom?, usedDefault?}; script={durationS?, lang?, scenes:[{scene, fromS, toS, visual, slots, narration}], assumptions?, usedDefault?}; audio={music:{style, gain?}|null, voice:{id, engine?, lang?}|null, sfx:{enabled, cues:[{when, sfx, t?}]}, usedDefault?}.'),
+    data: z.record(z.string(), z.any()).describe('Dữ liệu quyết định: style={kind, templateId, aspect, durationS, angle, styleNote?, pacing?, background?, cameraStyle?, mood?, pickedFrom?, usedDefault?}; script={durationS?, lang?, scenes:[{scene, fromS, toS, visual, camera?, emphasis?, slots, narration}], assumptions?, usedDefault?}; audio={music:{style, gain?}|null, voice:{id, engine?, lang?, speed?}|null, sfx:{enabled, cues:[{when, sfx, t?}]}, usedDefault?}.'),
   },
 }, async ({ jobId, step, stepToken, userConfirmed, userReply, data }) => {
   try {
@@ -262,6 +313,7 @@ server.registerTool('create_video', {
     templateIds: z.array(z.string().regex(TPL_REF)).min(1).max(MAX_BATCH).optional()
       .describe(`Nhiều mẫu (tối đa ${MAX_BATCH}), thay cho templateId: tạo 1 job mỗi mẫu với cùng nội dung + tuỳ chọn.`),
     content: z.string().min(5).max(4000),
+    name: z.string().max(40).optional().describe('Tên ngắn cho thư mục job (vd "the-nfc"). Bỏ trống = tự sinh slug ngắn từ nội dung.'),
     userNote: z.string().max(2000).optional().describe('Lời dặn bổ sung riêng cho video này (màu sắc, chủ thể, nhấn mạnh đoạn nào…) chèn nổi bật vào PROMPT.md.'),
     flow: z.enum(['auto', 'review', 'handoff']).optional()
       .describe(`auto (tự làm hết) | review (dừng duyệt prompt + preview) | handoff (người dùng tự chạy prompt ở chatbot/agent khác). Bỏ trống = ${FLOW_DEFAULT === 'ask' ? 'auto' : FLOW_DEFAULT}.`),
@@ -275,12 +327,12 @@ server.registerTool('create_video', {
     guidanceLang: z.enum(['auto', 'vi', 'en']).optional().describe('Bản hướng dẫn mẫu AI đọc: auto (mặc định) = theo ngôn ngữ nội dung; vi; en (mẫu chưa dịch thì dùng bản Việt). Chữ trên video luôn theo ngôn ngữ nội dung.'),
     audio: audioSchema.optional().describe('Âm thanh. Mặc định {music:"auto", voice:"auto", sfx:true}: AI chọn nhạc/tiếng động theo mẫu, chỉ đọc lời khi mẫu có narration.'),
   },
-}, async ({ templateId, templateIds, content, userNote, flow, copy, mode, model, durationS, ratio, runAt, guidanceLang, audio }) => {
+}, async ({ templateId, templateIds, content, name, userNote, flow, copy, mode, model, durationS, ratio, runAt, guidanceLang, audio }) => {
   if (templateId && templateIds) return fail('Chỉ truyền 1 trong 2: templateId hoặc templateIds');
   if (!templateId && !templateIds) return fail('Thiếu templateId (1 mẫu) hoặc templateIds (nhiều mẫu)');
   const f = flow || (FLOW_DEFAULT === 'ask' ? 'auto' : FLOW_DEFAULT);
   const hitl = { prompt: f !== 'auto', preview: f !== 'auto' };
-  const common = { content, userNote, hitl, durationS, aspect: ratio, mode: mode === 'agent' && f !== 'handoff' ? 'manual' : 'auto', model, runAt, source: 'mcp', guidanceLang, audio };
+  const common = { content, name, userNote, hitl, durationS, aspect: ratio, mode: mode === 'agent' && f !== 'handoff' ? 'manual' : 'auto', model, runAt, source: 'mcp', guidanceLang, audio };
   if (templateIds && templateIds.length > 1) {
     let jobs;
     try { jobs = createJobs({ ...common, templateIds }); } catch (e) { return fail(e.message); }

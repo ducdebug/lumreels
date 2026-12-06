@@ -6,17 +6,18 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   JOBS, jobDir, jobPaths, readJob, writeJob, logTo, parseDuration, parseRunAt,
-  refSheetPath, resolveMode, writeSystemPrompt, MODES,
+  refSheetPath, resolveMode, writeSystemPrompt, makeJobSlug, MODES,
 } from './jobs.mjs';
 import { resolveModel } from './config.mjs';
 import { readJobContext } from './prompt.mjs';
+import { researchInit, researchCollect, readJobResearch } from './research.mjs';
 import { resolveTemplate, listTemplates, readGuidance, wrapUntrusted } from '../packs/registry.mjs';
 import { normRatio, dimsOf } from '../engine/ratio.mjs';
 import { isRestrictedSource } from '../engine/sandbox.mjs';
 import { MUSIC_STYLES, MUSIC_LIST } from '../engine/audio/music.mjs';
 import { SFX_NAMES, SFX_LIST } from '../engine/audio/sfx.mjs';
 import { normalizeAudioPrefs, audioOptions, styleFromGuidance, voiceEngine, VIENEU_VOICES, KOKORO_VOICES } from '../engine/audio/prefs.mjs';
-import { detectLang } from '../engine/audio/voice.mjs';
+import { detectLang, normSpeed } from '../engine/audio/voice.mjs';
 import { validateAudioSpec } from '../engine/audio/mix.mjs';
 import { listClones, cloneView } from '../engine/audio/voice-store.mjs';
 import {
@@ -290,7 +291,7 @@ const STICK_SCENE_SCRIPT_GUIDE = [
 /**
  * Bước 0: Khởi tạo job ở trạng thái `planning`, ghi `context/00-topic.md`, trả ứng viên style + `stepToken`.
  */
-export function planStart({ topic, category, ratio, durationS, source = 'mcp' } = {}) {
+export function planStart({ topic, name, category, ratio, durationS, skipResearch = false, source = 'mcp' } = {}) {
   const cleanTopic = String(topic || '').trim();
   if (cleanTopic.length < 3) throw new Error('Chủ đề (topic) quá ngắn (tối thiểu 3 ký tự)');
   if (cleanTopic.length > 4000) throw new Error('Chủ đề (topic) quá dài (tối đa 4000 ký tự)');
@@ -298,8 +299,7 @@ export function planStart({ topic, category, ratio, durationS, source = 'mcp' } 
   const { width, height } = dimsOf(aspect);
   const dur = durationS !== undefined && durationS !== null && durationS !== '' ? parseDuration(durationS) : 8;
 
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(2, 14);
-  const id = `${stamp}-plan-${crypto.randomBytes(2).toString('hex')}`;
+  const id = makeJobSlug(cleanTopic, { name, fallback: 'plan' });
   const dir = path.join(JOBS, id);
   fs.mkdirSync(path.join(dir, 'scene'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'context'), { recursive: true });
@@ -307,7 +307,9 @@ export function planStart({ topic, category, ratio, durationS, source = 'mcp' } 
   const files = contextFiles(id);
   fs.writeFileSync(files.topic, `# Chủ đề / Yêu cầu gốc\n\n${cleanTopic}\n`);
 
-  const gate = issueGate('style');
+  const gate = skipResearch ? issueGate('style') : null;
+  const currentStep = skipResearch ? 'style' : 'research';
+  const researchState = skipResearch ? 'skipped' : 'pending';
   const job = {
     id,
     kind: 'template',
@@ -334,14 +336,26 @@ export function planStart({ topic, category, ratio, durationS, source = 'mcp' } 
       category: category || null,
       requestedRatio: ratio ? aspect : null,
       requestedDurationS: durationS !== undefined && durationS !== null && durationS !== '' ? dur : null,
-      currentStep: 'style',
+      currentStep,
+      researchState,
       completedSteps: [],
       staleSteps: [],
       gate,
     },
   };
   writeJob(job);
-  logTo(job)(`khởi tạo phiên planning (${source}): "${cleanTopic.slice(0, 160)}"`);
+  logTo(job)(`khởi tạo phiên planning (${source}, step=${currentStep}): "${cleanTopic.slice(0, 160)}"`);
+
+  if (!skipResearch) {
+    return {
+      jobId: id,
+      status: 'planning',
+      contextFile: files.topic,
+      currentStep: 'research',
+      researchRequired: true,
+      next: `BƯỚC TIẾP THEO BẮT BUỘC (trước khi chọn Style): Phân tích riêng cho video "${cleanTopic.slice(0, 120)}" 2–4 yếu tố quan trọng nhất cần research (vd: pacing/hook, visual/background, audio/voice speed, hoặc yếu tố đặc thù của chủ đề — mỗi video 1 bộ riêng, không cứng nhắc), rồi GỌI NGAY research_init({ jobId: "${id}", goal, factors }) để tạo các file <phan>.prompt.md + khung <phan>.json trong jobs/${id}/research/. Sau khi gọi research_init, liệt kê rõ các file prompt để người dùng đi research bên ngoài + file JSON để nộp, nhắc câu báo xong ("phần <ten> của job ${id} đã hoàn thành") rồi DỪNG ĐỢI. (Chỉ bỏ qua nếu người dùng chủ động bảo bỏ qua research → khi đó gọi research_collect({ jobId: "${id}", skip: true })).`,
+    };
+  }
 
   const ranked = rankStyleCandidates({ topic: cleanTopic, category, ratio: ratio || undefined });
   return {
@@ -355,6 +369,60 @@ export function planStart({ topic, category, ratio, durationS, source = 'mcp' } 
     otherStylesSummary: ranked.otherStylesSummary,
     next: 'CHƯA gọi plan_step ngay trong lượt này! Hãy tự lọc ra 3–4 style hợp nhất từ candidates (chú ý cả mục notFit để loại mẫu kỵ), đánh dấu phương án tốt nhất là [1 - Mặc định], trình bày ngắn gọn cho người dùng (nhắc gõ ok / 1 / Enter để chốt Mặc định hoặc chọn số/góp ý) rồi DỪNG ĐỢI phản hồi.',
   };
+}
+
+/**
+ * Wrapper cho researchInit gắn với Step Gate của phiên planning (chuyển researchState → waiting_user).
+ */
+export function planResearchInit(opts = {}) {
+  const res = researchInit(opts);
+  const job = readJob(res.jobId);
+  if (job?.plan) {
+    job.plan.researchState = 'waiting_user';
+    if (!job.plan.completedSteps?.includes('style')) job.plan.currentStep = 'research';
+    writeJob(job);
+  }
+  return res;
+}
+
+/**
+ * Wrapper cho researchCollect gắn với Step Gate: khi toàn bộ research đã xong (hoặc được skip),
+ * tự mở khoá bước `style` (cấp stepToken + trả danh sách candidates để AI đề xuất Style bám sát kết quả research).
+ */
+export function planResearchCollect(opts = {}) {
+  const res = researchCollect(opts);
+  const job = readJob(res.jobId);
+  if (!job?.plan) return res;
+
+  if (res.allFinished) {
+    job.plan.researchState = res.done.length ? 'done' : 'skipped';
+    if (job.plan.currentStep === 'research') {
+      const gate = issueGate('style');
+      job.plan.currentStep = 'style';
+      job.plan.gate = gate;
+      writeJob(job);
+      const ranked = rankStyleCandidates({
+        topic: job.plan.topic || job.content,
+        category: job.plan.category || undefined,
+        ratio: job.plan.requestedRatio || undefined,
+      });
+      const research = readJobResearch(jobDir(job.id));
+      return {
+        ...res,
+        unlockedStep: 'style',
+        stepToken: gate.token,
+        totalStyles: ranked.total,
+        candidates: ranked.candidates,
+        otherStylesSummary: ranked.otherStylesSummary,
+        researchSummary: research.items,
+        next: res.done.length
+          ? `Đã hoàn tất research cho job "${job.id}" và mở khoá bước Style! Hãy tóm tắt ngắn các điểm chính rút ra từ research, lọc 3–4 style hợp nhất từ candidates (đánh dấu [1 - Mặc định], lồng luôn hướng nhịp/background/góc máy từ research) rồi DỪNG ĐỢI người dùng chọn trước khi gọi plan_step(step="style").`
+          : `Đã bỏ qua research và mở khoá bước Style cho job "${job.id}"! Hãy lọc 3–4 style hợp nhất từ candidates (đánh dấu [1 - Mặc định]), trình bày ngắn gọn cho người dùng và DỪNG ĐỢI phản hồi trước khi gọi plan_step(step="style").`,
+      };
+    }
+    writeJob(job);
+  }
+  return res;
 }
 
 function buildBriefFromContext(style, script, audio = null) {
@@ -401,9 +469,11 @@ function buildAudioSkeleton(script, audio) {
       .map((s) => ({ t: Math.max(0, Number(s.fromS) || 0), text: String(s.narration).trim() }));
     if (lines.length) {
       const ve = voiceEngine(audio.voice.id);
+      const speed = audio.voice.speed !== undefined ? normSpeed(audio.voice.speed) : 1;
       spec.voice = {
         speaker: ve.speaker,
         engine: ve.engine,
+        ...(Math.abs(speed - 1) >= 0.01 ? { speed } : {}),
         gain: 0,
         lines,
       };
@@ -461,6 +531,9 @@ export function planStep({ jobId, step, stepToken, userConfirmed, userReply, dat
   const job = readJob(jobId);
   if (!job) throw new Error('Không thấy job ' + jobId);
   if (!job.plan) throw new Error(`Job ${jobId} không phải phiên planning (tạo bằng create_video).`);
+  if (job.plan.currentStep === 'research' || (job.plan.researchState && !['done', 'skipped'].includes(job.plan.researchState))) {
+    throw new Error(`Chặng Research của job "${jobId}" chưa hoàn tất (đang ở trạng thái: ${job.plan.researchState || 'pending'}). Hãy gọi research_init({ jobId, factors }) để tạo prompt research cho người dùng và thu kết quả bằng research_collect (hoặc gọi research_collect({ jobId, skip: true }) nếu người dùng chủ động yêu cầu bỏ qua research).`);
+  }
   if (!PLAN_STEPS.includes(step)) throw new Error(`Bước không hợp lệ: "${step}" (chỉ nhận: ${PLAN_STEPS.join(' | ')})`);
 
   const reply = verifyGate(job, { step, stepToken, userConfirmed, userReply, bypassTurnDelay });
@@ -511,6 +584,10 @@ export function planStep({ jobId, step, stepToken, userConfirmed, userReply, dat
       durationS,
       angle: String(data.angle || '').trim(),
       styleNote: String(data.styleNote || '').trim(),
+      ...(data.pacing ? { pacing: String(data.pacing).trim() } : {}),
+      ...(data.background ? { background: String(data.background).trim() } : {}),
+      ...(data.cameraStyle ? { cameraStyle: String(data.cameraStyle).trim() } : {}),
+      ...(data.mood ? { mood: String(data.mood).trim() } : {}),
       pickedFrom: Array.isArray(data.pickedFrom) ? data.pickedFrom.map(String) : [],
       usedDefault: !!data.usedDefault,
       decidedAt: new Date().toISOString(),
@@ -593,6 +670,8 @@ export function planStep({ jobId, step, stepToken, userConfirmed, userReply, dat
         fromS: +fromS.toFixed(2),
         toS: +toS.toFixed(2),
         visual,
+        ...(s.camera ? { camera: String(s.camera).trim() } : {}),
+        ...(s.emphasis ? { emphasis: String(s.emphasis).trim() } : {}),
         slots,
         narration,
       };
@@ -681,15 +760,17 @@ export function planStep({ jobId, step, stepToken, userConfirmed, userReply, dat
   let voiceDoc = null;
   if (data.voice !== null && data.voice !== undefined && data.voice !== 'none') {
     const rawId = typeof data.voice === 'string' ? data.voice.trim() : String(data.voice.id || data.voice.speaker || '').trim();
+    const rawSpeed = typeof data.voice === 'object' ? data.voice.speed : undefined;
+    const speed = rawSpeed !== undefined && rawSpeed !== null && rawSpeed !== '' ? normSpeed(rawSpeed) : 1;
     if (rawId && rawId !== 'none') {
       const prefs = normalizeAudioPrefs({ voice: rawId });
       if (prefs.voice === 'auto') {
         const defaultId = (ctx.script.lang || 'vi') === 'en' ? 'af_heart' : 'Trúc Ly';
         const ve = voiceEngine(defaultId);
-        voiceDoc = { id: defaultId, engine: ve.engine, lang: ve.lang };
+        voiceDoc = { id: defaultId, engine: ve.engine, lang: ve.lang, ...(Math.abs(speed - 1) >= 0.01 ? { speed } : {}) };
       } else {
         const ve = voiceEngine(prefs.voice);
-        voiceDoc = { id: prefs.voice, engine: ve.engine, lang: ve.lang };
+        voiceDoc = { id: prefs.voice, engine: ve.engine, lang: ve.lang, ...(Math.abs(speed - 1) >= 0.01 ? { speed } : {}) };
       }
     }
   }
@@ -825,7 +906,7 @@ export function planFinalize({ jobId, mode, model, runAt, includePrompt = true }
   }
   writeJob(job);
 
-  logTo(job)(`plan_finalize: đã biên dịch brief.json + PROMPT.md + scene/audio.json (status → ${job.status}, mode=${nextMode})`);
+  logTo(job)(`plan_finalize: đã biên dịch brief.json + PROMPT.md + PROMPT_RAW.md (tham khảo ngoài) + scene/audio.json (status → ${job.status}, mode=${nextMode})`);
 
   const promptText = fs.readFileSync(p.prompt, 'utf8');
   const systemAiAvailable = resolveMode('auto') !== 'manual';
@@ -844,6 +925,7 @@ export function planFinalize({ jobId, mode, model, runAt, includePrompt = true }
       contextDir: p.contextDir,
       brief: p.brief,
       prompt: p.prompt,
+      promptRaw: p.promptRaw,
       audioSpec: p.audioSpec,
       sceneHtml: p.sceneHtml,
     },

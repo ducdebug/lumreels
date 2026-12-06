@@ -13,7 +13,8 @@ import {
 import { formatIssueLines } from './hitl.mjs';
 import { writeHandoff, collectHandoff } from './handoff.mjs';
 import { MODEL_CHOICES } from './config.mjs';
-import { planStart, planStep, planFinalize, rankStyleCandidates, extractGuidanceForScripting } from './plan.mjs';
+import { planStart, planStep, planFinalize, planResearchInit, planResearchCollect, rankStyleCandidates, extractGuidanceForScripting } from './plan.mjs';
+import { defaultResearchFactors } from './research.mjs';
 import { readJobContext } from './prompt.mjs';
 import { resolveRewriteEngine, runTextAi } from './rewrite.mjs';
 import { detectLang } from '../engine/audio/voice.mjs';
@@ -442,7 +443,7 @@ function buildCliAudioChoices(job, script, audioCatalog) {
  * Luồng đồng quyết định từng bước trên Terminal (Spec 01 §5) khi chạy `node cli.mjs make --content "..."` không có `--template`,
  * hoặc khi tiếp tục 1 job đang ở trạng thái `planning` (`node cli.mjs hitl <jobId>`).
  */
-export async function interactivePlan({ jobId: existingId, topic, category, ratio, durationS, mode, model } = {}) {
+export async function interactivePlan({ jobId: existingId, topic, name, category, ratio, durationS, mode, model } = {}) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   let jobId = existingId;
   let stepToken;
@@ -453,12 +454,12 @@ export async function interactivePlan({ jobId: existingId, topic, category, rati
 
   try {
     if (!jobId) {
-      const started = planStart({ topic, category, ratio, durationS, source: 'cli' });
+      const started = planStart({ topic, name, category, ratio, durationS, source: 'cli' });
       jobId = started.jobId;
       stepToken = started.stepToken;
-      candidates = started.candidates;
-      currentStep = 'style';
-      console.log(`\n✓ Đã tạo job ${jobId} (${started.contextFile})`);
+      candidates = started.candidates || [];
+      currentStep = started.currentStep || 'research';
+      console.log(`\n✓ Đã tạo job "${jobId}" (${started.contextFile})`);
     } else {
       const existing = readJob(jobId);
       if (!existing) throw new Error('Không thấy job ' + jobId);
@@ -467,13 +468,59 @@ export async function interactivePlan({ jobId: existingId, topic, category, rati
       stepToken = existing.plan.gate?.token;
       currentStep = existing.plan.currentStep || 'style';
       candidates = rankStyleCandidates({ topic, category: existing.plan.category, ratio: existing.plan.requestedRatio || undefined }).candidates;
-      console.log(`\n→ Tiếp tục phiên planning job ${jobId} (đang ở bước: ${currentStep})`);
+      console.log(`\n→ Tiếp tục phiên planning job "${jobId}" (đang ở bước: ${currentStep})`);
     }
 
     while (currentStep !== 'done') {
       const job = readJob(jobId);
       const ctx = readJobContext(jobDir(jobId));
       stepToken = job?.plan?.gate?.token || stepToken;
+
+      // ---------- BƯỚC 0: RESEARCH NGOÀI ----------
+      if (currentStep === 'research') {
+        console.log(`\n── BƯỚC 0: RESEARCH NGOÀI · job "${jobId}" ──`);
+        const state = job?.plan?.researchState || 'pending';
+        if (state === 'pending') {
+          console.log('  [1 - Mặc định] Tạo bộ prompt + khung JSON research (pacing, visual, audio) để đi research bên ngoài');
+          console.log('  [2] Bỏ qua research, sang bước chọn Style luôn');
+          const raw = (await rl.question('Chọn [1/2] (Enter / ok = 1 Mặc định): ')).trim().toLowerCase();
+          if (raw === '2' || raw === 'skip') {
+            const unlocked = planResearchCollect({ jobId, skip: true });
+            stepToken = unlocked.stepToken;
+            candidates = unlocked.candidates || candidates;
+            currentStep = 'style';
+            continue;
+          }
+          const ri = planResearchInit({ jobId, goal: topic, factors: defaultResearchFactors(topic, job) });
+          console.log(`\n✓ Đã tạo bộ prompt & khung JSON tại: ${ri.researchDir}`);
+          for (const f of ri.factors) {
+            console.log(`  • ${f.key.padEnd(10)} prompt: ${f.promptFile}`);
+            console.log(`    ${''.padEnd(10)} nộp JSON: ${f.dataFile}`);
+          }
+          console.log(`\nDán kết quả JSON vào từng file rồi chạy lại: node cli.mjs hitl ${jobId}`);
+          return readJob(jobId);
+        }
+        const checked = planResearchCollect({ jobId });
+        if (checked.allFinished) {
+          console.log(`✓ Đã thu xong research (${checked.done.join(', ') || 'đã bỏ qua'}) → mở khoá bước Style!`);
+          stepToken = checked.stepToken;
+          candidates = checked.candidates || candidates;
+          currentStep = 'style';
+          continue;
+        }
+        console.log(`Đã nộp: [${checked.done.join(', ') || 'chưa có'}] · Còn chờ: [${checked.pending.join(', ')}]`);
+        for (const e of checked.errors) console.log(`  ✗ ${e.key}: ${e.error}`);
+        const ans = (await rl.question('Gõ "s" để bỏ qua phần còn lại và đi tiếp, hoặc Enter để dừng đợi bạn điền nốt JSON: ')).trim().toLowerCase();
+        if (ans === 's' || ans === 'skip') {
+          let last = checked;
+          for (const k of checked.pending) last = planResearchCollect({ jobId, part: k, skip: true });
+          stepToken = last.stepToken;
+          candidates = last.candidates || candidates;
+          currentStep = 'style';
+          continue;
+        }
+        return readJob(jobId);
+      }
 
       // ---------- BƯỚC 1: STYLE ----------
       if (currentStep === 'style') {

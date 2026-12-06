@@ -9,7 +9,7 @@ import path from 'node:path';
 import { run, probe } from '../lib.mjs';
 import { SFX_NAMES, writeSfx } from './sfx.mjs';
 import { MUSIC_STYLES, writeMusic } from './music.mjs';
-import { synthVoice, detectLang } from './voice.mjs';
+import { synthVoice, detectLang, normSpeed } from './voice.mjs';
 import { voiceEngine, defaultVoiceFor } from './prefs.mjs';
 import { hashStr } from './dsp.mjs';
 
@@ -35,10 +35,16 @@ export function validateAudioSpec(spec) {
     if (!SFX_NAMES.includes(s.name)) errs.push(`sfx[${i}].name "${s.name}" không có (có: ${SFX_NAMES.join(', ')})`);
     if (!(typeof s.t === 'number' && s.t >= 0)) errs.push(`sfx[${i}].t phải là số giây ≥ 0`);
   });
+  if (spec.voice && spec.voice.speed !== undefined) {
+    try { normSpeed(spec.voice.speed); } catch (e) { errs.push(e.message); }
+  }
   const lines = spec.voice?.lines || [];
   lines.forEach((l, i) => {
     if (!(typeof l.t === 'number' && l.t >= 0)) errs.push(`voice.lines[${i}].t phải là số giây ≥ 0`);
     if (!String(l.text || '').trim()) errs.push(`voice.lines[${i}].text trống`);
+    if (l.speed !== undefined) {
+      try { normSpeed(l.speed); } catch (e) { errs.push(`voice.lines[${i}].speed: ${e.message}`); }
+    }
   });
   if (errs.length) throw new Error('audio.json sai: ' + errs.join('; '));
   return spec;
@@ -90,7 +96,8 @@ export async function buildMix(sceneDir, { duration, workDir, log = console.log,
     // thiếu engine → suy từ tên giọng (af_heart → kokoro, edge:… → edge, còn lại vieneu; máy thiếu thì edge-tts)
     const speaker = spec.voice.speaker || defaultVoiceFor(detectLang(lines.map((l) => l.text).join(' ')));
     const ve = spec.voice.engine ? { engine: spec.voice.engine, speaker } : voiceEngine(speaker);
-    voice = await synthVoice(lines, workDir, { engine: ve.engine, voice: ve.speaker, log });
+    const speed = spec.voice.speed !== undefined ? normSpeed(spec.voice.speed) : 1;
+    voice = await synthVoice(lines, workDir, { engine: ve.engine, voice: ve.speaker, speed, log });
     voice.forEach((v, i) => {
       const end = v.t + v.dur, next = i + 1 < voice.length ? voice[i + 1].t : duration;
       if (end > next + 0.05) warn(`lời "${v.text}" dài ${v.dur.toFixed(2)}s, từ ${v.t}s tới ${end.toFixed(2)}s, lấn sang ${i + 1 < voice.length ? `câu sau (${next}s)` : `hết video (${duration.toFixed(2)}s)`}. Rút gọn câu hoặc dời mốc.`);
